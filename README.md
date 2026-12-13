@@ -1,5 +1,5 @@
 <h1>
-  <img src="docs/icon.svg" alt="Unlocker" width="36" height="36" align="absmiddle" />
+  <img src="docs/icon.svg" alt="Unlocker" width="34" height="40" align="absmiddle" />
   Unlocker
 </h1>
 
