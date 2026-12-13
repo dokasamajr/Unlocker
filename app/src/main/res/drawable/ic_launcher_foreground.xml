@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Shield outline -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,23 L78,31.5 L78,53 C78,68.5 67.5,81 54,85.5 C40.5,81 30,68.5 30,53 L30,31.5 Z"
+        android:strokeColor="#22C55E"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="3.2" />
+    <!-- Subtle inner shield glow fill -->
+    <path
+        android:fillColor="#1A22C55E"
+        android:pathData="M54,27 L74,34.2 L74,52.8 C74,66.2 65.2,76.8 54,80.8 C42.8,76.8 34,66.2 34,52.8 L34,34.2 Z" />
+    <!-- Unlocked shackle -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M47,47 V41.5 C47,37.4 50.1,34 54,34 C57.2,34 59.8,36.2 60.6,39.2"
+        android:strokeColor="#F8FAFC"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="3.8" />
+    <!-- Lock body -->
+    <path
+        android:fillColor="#F8FAFC"
+        android:pathData="M45,48 H63 C64.7,48 66,49.3 66,51 V63 C66,64.7 64.7,66 63,66 H45 C43.3,66 42,64.7 42,63 V51 C42,49.3 43.3,48 45,48 Z" />
+    <!-- Keyhole accent -->
+    <path
+        android:fillColor="#0D1117"
+        android:pathData="M54,53.5 A2.3,2.3 0 1,0 54,58.1 A2.3,2.3 0 1,0 54,53.5 Z" />
+    <path
+        android:fillColor="#0D1117"
+        android:pathData="M52.8,56.5 H55.2 L55.8,61.5 H52.2 Z" />
+</vector>
