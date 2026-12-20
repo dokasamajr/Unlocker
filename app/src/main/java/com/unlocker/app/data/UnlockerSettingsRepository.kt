@@ -2,6 +2,7 @@ package com.unlocker.app.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.util.AtomicFile
 import com.unlocker.app.dpi.DpiStrategy
 import com.unlocker.app.nativebridge.MiniDpiPreset
 import com.unlocker.app.tgws.MtProtoConstants
@@ -9,12 +10,15 @@ import com.unlocker.app.tgws.MtProtoCrypto
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.io.File
+import java.io.FileNotFoundException
 import java.util.UUID
 
 class UnlockerSettingsRepository(context: Context) {
     private val appContext = context.applicationContext
     private val prefs: SharedPreferences =
         appContext.getSharedPreferences("unlocker_unified_prefs", Context.MODE_PRIVATE)
+    private val proxySecretFile = AtomicFile(File(appContext.noBackupFilesDir, "tg_proxy_secret"))
 
     private val lock = Any()
 
@@ -43,13 +47,7 @@ class UnlockerSettingsRepository(context: Context) {
             savedApps
         }
 
-        var secret = prefs.getString(KEY_TG_SECRET_HEX, null)
-        if (secret == null || !MtProtoCrypto.isValidSecretHex(secret)) {
-            secret = MtProtoCrypto.generateRandomSecretHex()
-            prefs.edit().putString(KEY_TG_SECRET_HEX, secret).apply()
-        } else {
-            secret = MtProtoCrypto.normalizeSecretHex(secret)
-        }
+        val secret = loadProxySecret()
 
         val yt = YtProfileSettings(
             strategy = DpiStrategy.fromId(prefs.getString(KEY_YT_STRATEGY, DpiStrategy.S16_OOB_DROPSACK_TLSREC.id)),
@@ -65,6 +63,7 @@ class UnlockerSettingsRepository(context: Context) {
         val tg = TgProfileSettings(
             listenPort = prefs.getInt(KEY_TG_PORT, 1443).coerceIn(1024, 65535),
             channelMode = TgChannelMode.fromId(prefs.getString(KEY_TG_MODE, null)),
+            privacyMode = prefs.getString(KEY_TG_PROFILE_PRIVACY, null)?.let { TgPrivacyMode.fromId(it) },
             mediaViaCfOrWorker = prefs.getBoolean(KEY_TG_MEDIA_CF, true),
             workerDomainsRaw = prefs.getString(KEY_TG_WORKERS, "") ?: "",
             customCfProxyDomainsRaw = prefs.getString(KEY_TG_CUSTOM_CF, "") ?: "",
@@ -81,6 +80,14 @@ class UnlockerSettingsRepository(context: Context) {
 
         return UnlockerConfig(
             onboardingCompleted = prefs.getBoolean(KEY_ONBOARDING_DONE, false),
+            tgPrivacyMode = TgPrivacyMode.fromPreferences(
+                id = prefs.getString(KEY_TG_PRIVACY, null),
+                hasLegacySettings = prefs.contains(KEY_TG_MODE),
+            ),
+            showTgPrivacyMigration = prefs.getBoolean(
+                KEY_TG_PRIVACY_NOTICE,
+                prefs.contains(KEY_TG_MODE) && !prefs.contains(KEY_TG_PRIVACY),
+            ),
             expertMode = prefs.getBoolean(KEY_EXPERT_MODE, false),
             themeMode = AppThemeMode.fromId(prefs.getString(KEY_THEME_MODE, null)),
             useDynamicColor = prefs.getBoolean(KEY_DYNAMIC_COLOR, false),
@@ -101,6 +108,31 @@ class UnlockerSettingsRepository(context: Context) {
         )
     }
 
+    private fun loadProxySecret(): String {
+        val stored = try {
+            proxySecretFile.readFully().toString(Charsets.UTF_8)
+        } catch (_: FileNotFoundException) {
+            null
+        }
+        val candidate = stored ?: prefs.getString(KEY_TG_SECRET_HEX, null)
+        val secret = candidate?.takeIf(MtProtoCrypto::isValidSecretHex)
+            ?.let(MtProtoCrypto::normalizeSecretHex) ?: MtProtoCrypto.generateRandomSecretHex()
+        if (stored != secret) writeProxySecret(secret)
+        if (prefs.contains(KEY_TG_SECRET_HEX)) prefs.edit().remove(KEY_TG_SECRET_HEX).apply()
+        return secret
+    }
+
+    private fun writeProxySecret(secret: String) {
+        val output = proxySecretFile.startWrite()
+        try {
+            output.write(secret.toByteArray(Charsets.UTF_8))
+            proxySecretFile.finishWrite(output)
+        } catch (e: Exception) {
+            proxySecretFile.failWrite(output)
+            throw e
+        }
+    }
+
     fun update(transform: (UnlockerConfig) -> UnlockerConfig): UnlockerConfig {
         synchronized(lock) {
             val rawNext = transform(_config.value)
@@ -114,6 +146,7 @@ class UnlockerSettingsRepository(context: Context) {
                 yt = rawNext.yt.copy(socksPort = rawNext.yt.socksPort.coerceIn(1024, 65535)),
                 tg = rawNext.tg.copy(listenPort = rawNext.tg.listenPort.coerceIn(1024, 65535)),
             )
+            if (next.tgSecretHex != _config.value.tgSecretHex) writeProxySecret(next.tgSecretHex)
             persistConfigLocked(next)
             _config.value = next
             return next
@@ -376,7 +409,6 @@ class UnlockerSettingsRepository(context: Context) {
             .putBoolean(KEY_ENABLE_YT, cfg.enableYouTube)
             .putBoolean(KEY_ENABLE_TG, cfg.enableTelegram)
             .putString(KEY_ACTIVE_PROFILE_ID, cfg.activeProfileId)
-            .putString(KEY_TG_SECRET_HEX, cfg.tgSecretHex)
             .putString(KEY_YT_STRATEGY, cfg.yt.strategy.id)
             .putString(KEY_YT_ROUTING, cfg.yt.routingMode.id)
             .putStringSet(KEY_YT_WHITELIST, cfg.yt.whitelistedPackages)
@@ -387,6 +419,9 @@ class UnlockerSettingsRepository(context: Context) {
             .putInt(KEY_YT_PORT, cfg.yt.socksPort)
             .putInt(KEY_TG_PORT, cfg.tg.listenPort)
             .putString(KEY_TG_MODE, cfg.tg.channelMode.id)
+            .putString(KEY_TG_PRIVACY, cfg.tgPrivacyMode.id)
+            .putBoolean(KEY_TG_PRIVACY_NOTICE, cfg.showTgPrivacyMigration)
+            .putString(KEY_TG_PROFILE_PRIVACY, cfg.tg.privacyMode?.id)
             .putBoolean(KEY_TG_MEDIA_CF, cfg.tg.mediaViaCfOrWorker)
             .putString(KEY_TG_WORKERS, cfg.tg.workerDomainsRaw)
             .putString(KEY_TG_CUSTOM_CF, cfg.tg.customCfProxyDomainsRaw)
@@ -429,6 +464,9 @@ class UnlockerSettingsRepository(context: Context) {
 
         private const val KEY_TG_PORT = "tg_port"
         private const val KEY_TG_MODE = "tg_mode"
+        private const val KEY_TG_PRIVACY = "tg_privacy"
+        private const val KEY_TG_PRIVACY_NOTICE = "tg_privacy_notice"
+        private const val KEY_TG_PROFILE_PRIVACY = "tg_profile_privacy"
         private const val KEY_TG_MEDIA_CF = "tg_media_cf"
         private const val KEY_TG_WORKERS = "tg_workers"
         private const val KEY_TG_CUSTOM_CF = "tg_custom_cf"

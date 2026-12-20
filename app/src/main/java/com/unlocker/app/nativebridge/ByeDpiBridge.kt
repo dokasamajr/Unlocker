@@ -104,10 +104,11 @@ object ByeDpiBridge {
         }
         val fullArgs = listOf("ciadpi") + args
         if (logCommand) {
-            AppLogger.infoYt("Запуск ByeDPI (127.0.0.1:$port): ${args.joinToString(" ")}")
+            AppLogger.infoYt("Запуск ByeDPI (127.0.0.1:$port)")
         }
 
-        val fd = nativeCreateSocket(fullArgs.toTypedArray())
+        val fd = nativeCreateSocket(fullArgs.toTypedArray(), port)
+        require(fd != -2) { "Аргументы ByeDPI не должны менять локальный адрес или порт прокси" }
         if (fd < 0) {
             AppLogger.errorYt("Ошибка инициализации сокета ByeDPI (код $fd)")
             return false
@@ -142,7 +143,7 @@ object ByeDpiBridge {
         }
     }
 
-    private external fun nativeCreateSocket(args: Array<String>): Int
+    private external fun nativeCreateSocket(args: Array<String>, port: Int): Int
     private external fun nativeStartLoop(serverFd: Int): Int
     private external fun nativeStopLoop(serverFd: Int): Int
 }

@@ -81,6 +81,21 @@ enum class TgChannelMode(val id: String, val label: String, val description: Str
     }
 }
 
+enum class TgPrivacyMode(val id: String, val label: String, val description: String) {
+    PRIVATE("private", "Приватный", "Только Direct WS и свои прокси с TLS (без публичного пула)"),
+    BALANCED("balanced", "Сбалансированный", "Публичный пул CF только по TLS:443 (при блокировке 16 КБ выберите «Максимальная совместимость»)"),
+    MAXIMUM_COMPATIBILITY("maximum_compatibility", "Максимальная совместимость", "Публичный пул CF и порт 80 без TLS (обходит блокировку 16 КБ на Wi-Fi и моб. сетях)");
+
+    companion object {
+        fun fromId(id: String): TgPrivacyMode = entries.firstOrNull { it.id == id } ?: PRIVATE
+
+        fun fromPreferences(id: String?, hasLegacySettings: Boolean): TgPrivacyMode {
+            if (id != null) return fromId(id)
+            return if (hasLegacySettings) MAXIMUM_COMPATIBILITY else BALANCED
+        }
+    }
+}
+
 data class YtProfileSettings(
     val strategy: DpiStrategy = DpiStrategy.S16_OOB_DROPSACK_TLSREC,
     val routingMode: VpnRoutingMode = VpnRoutingMode.WHITELIST,
@@ -103,6 +118,8 @@ data class TgProfileSettings(
     val dcRedirectsRaw: String = MtProtoConstants.DEFAULT_DC_REDIRECTS_TEXT,
     val enableMiniByeDpi: Boolean = false,
     val miniDpiPreset: MiniDpiPreset = MiniDpiPreset.WIFI_OOB_DROPSACK,
+    // Legacy profiles inherit the device policy. Profiles can only tighten it.
+    val privacyMode: TgPrivacyMode? = null,
 )
 
 data class UnlockerProfile(
@@ -143,10 +160,17 @@ data class UnlockerConfig(
     val lastTgDiagReport: String = "",
     val cachedCfDomains: List<String> = emptyList(),
     val cachedCfUpdatedAtMs: Long = 0L,
+    val tgPrivacyMode: TgPrivacyMode = TgPrivacyMode.BALANCED,
+    val showTgPrivacyMigration: Boolean = false,
 ) {
+    val allowPublicCfPool: Boolean
+        get() = tg.enablePublicCfPool && tgPrivacyMode != TgPrivacyMode.PRIVATE &&
+            tg.privacyMode != TgPrivacyMode.PRIVATE
+
+    val allowPlainWebSocket: Boolean
+        get() = tgPrivacyMode == TgPrivacyMode.MAXIMUM_COMPATIBILITY &&
+            (tg.privacyMode == null || tg.privacyMode == TgPrivacyMode.MAXIMUM_COMPATIBILITY)
+
     val deepLink: String
         get() = "tg://proxy?server=127.0.0.1&port=${tg.listenPort}&secret=dd$tgSecretHex"
-
-    val httpsLink: String
-        get() = "https://t.me/proxy?server=127.0.0.1&port=${tg.listenPort}&secret=dd$tgSecretHex"
 }

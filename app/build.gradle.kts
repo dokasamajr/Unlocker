@@ -5,6 +5,8 @@ plugins {
 
 import java.util.Properties
 
+val enableApkUpdates = providers.gradleProperty("ENABLE_APK_UPDATES").orNull?.toBooleanStrictOrNull() ?: true
+
 val keystoreProps = Properties().apply {
     val propsFile = rootProject.file("keystore.properties")
     if (propsFile.isFile) {
@@ -25,9 +27,10 @@ android {
         applicationId = "com.unlocker.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.0.0"
+        versionCode = 3
+        versionName = "1.0.1"
         buildConfigField("String", "GITHUB_REPO", "\"dokasamajr/Unlocker\"")
+        buildConfigField("boolean", "ENABLE_APK_UPDATES", enableApkUpdates.toString())
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
@@ -62,6 +65,13 @@ android {
             if (releaseSigning.storeFile != null) {
                 signingConfig = releaseSigning
             }
+        }
+    }
+
+    if (enableApkUpdates) {
+        sourceSets {
+            getByName("debug").manifest.srcFile("src/apkUpdates/AndroidManifest.xml")
+            getByName("release").manifest.srcFile("src/apkUpdates/AndroidManifest.xml")
         }
     }
 

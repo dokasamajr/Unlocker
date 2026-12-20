@@ -40,11 +40,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.unlocker.app.data.TgChannelMode
+import com.unlocker.app.data.TgPrivacyMode
 import com.unlocker.app.data.UnlockerConfig
 import com.unlocker.app.diag.RecommendedConfigPatch
 import com.unlocker.app.diag.TgDiagProgress
@@ -72,6 +74,8 @@ fun TelegramScreen(
     onToggleExpertMode: (Boolean) -> Unit,
     onConnectTelegram: () -> Unit,
     onCopyLink: () -> Unit,
+    onRotateSecret: () -> Unit,
+    onSelectPrivacyMode: (TgPrivacyMode) -> Unit,
     onStartTgDiag: () -> Unit,
     onCancelTgDiag: () -> Unit,
     onApplyDiagPatch: (RecommendedConfigPatch) -> Unit,
@@ -87,6 +91,7 @@ fun TelegramScreen(
     onRefreshCfFromGitHub: () -> Unit,
 ) {
     val statusColors = LocalStatusColors.current
+    val focusManager = LocalFocusManager.current
     val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
     val tg = config.tg
 
@@ -181,7 +186,38 @@ fun TelegramScreen(
                 }
             }
 
-            // 3. Diagnostics Card
+            // 3. Privacy Mode Card
+            SectionCard {
+                Column {
+                    Text(
+                        text = "Конфиденциальность",
+                        style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    TgPrivacyMode.entries.forEachIndexed { idx, mode ->
+                        RadioListRow(
+                            title = mode.label,
+                            subtitle = mode.description,
+                            selected = config.tgPrivacyMode == mode,
+                            onClick = { onSelectPrivacyMode(mode) },
+                        )
+                        if (idx < TgPrivacyMode.entries.lastIndex || tg.privacyMode != null) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                        }
+                    }
+                    tg.privacyMode?.let { limit ->
+                        Text(
+                            text = "Ограничение активного профиля: ${limit.label}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        )
+                    }
+                }
+            }
+
+            // 4. Diagnostics Card
             SectionCard {
                 Column(
                     modifier = Modifier.padding(14.dp),
@@ -218,6 +254,34 @@ fun TelegramScreen(
                             Icon(UnlockerIcons.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(8.dp))
                             Text("Проверить каналы на текущей сети")
+                        }
+                    }
+
+                    if (!tgDiag.running && tgDiag.results.isNotEmpty() && tgDiag.results.none { it.ok } &&
+                        config.tgPrivacyMode != TgPrivacyMode.MAXIMUM_COMPATIBILITY && tg.privacyMode == null
+                    ) {
+                        Surface(
+                            shape = MaterialTheme.shapes.medium,
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = "На этой сети может понадобиться WebSocket без TLS (порт 80).",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                OutlinedButton(
+                                    onClick = { onSelectPrivacyMode(TgPrivacyMode.MAXIMUM_COMPATIBILITY) },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = MaterialTheme.shapes.small,
+                                ) {
+                                    Text("Включить максимальную совместимость")
+                                }
+                            }
                         }
                     }
 
@@ -314,16 +378,18 @@ fun TelegramScreen(
                             modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            SwitchSettingRow(
-                                title = "Порт 80 (WS без TLS)",
-                                subtitle = "Полезно на мобильной сети, если TLS:443 режется",
-                                checked = tg.disableSecurePort80,
-                                onCheckedChange = onTogglePort80,
-                            )
-                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                            if (config.allowPlainWebSocket) {
+                                SwitchSettingRow(
+                                    title = "Только порт 80 для CF / Worker",
+                                    subtitle = "Принудительно использовать WS без TLS на 80 порту",
+                                    checked = tg.disableSecurePort80,
+                                    onCheckedChange = onTogglePort80,
+                                )
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                            }
                             SwitchSettingRow(
                                 title = "Медиа через CF / Worker",
-                                subtitle = "Ускоряет загрузку фото и видео",
+                                subtitle = "Ускоряет фото и видео через CF / Worker (если разрешено режимом конфиденциальности)",
                                 checked = tg.mediaViaCfOrWorker,
                                 onCheckedChange = onToggleMediaViaCf,
                             )
@@ -356,7 +422,10 @@ fun TelegramScreen(
                             val workerDirty = workerInput.trim() != tg.workerDomainsRaw.trim()
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 FilledTonalButton(
-                                    onClick = { onUpdateWorkers(workerInput.trim()) },
+                                    onClick = {
+                                        focusManager.clearFocus()
+                                        onUpdateWorkers(workerInput.trim())
+                                    },
                                     enabled = workerDirty,
                                     shape = MaterialTheme.shapes.small,
                                 ) {
@@ -364,6 +433,7 @@ fun TelegramScreen(
                                 }
                                 if (tg.workerDomainsRaw.isNotBlank() || workerInput.isNotBlank()) {
                                     TextButton(onClick = {
+                                        focusManager.clearFocus()
                                         workerInput = ""
                                         onUpdateWorkers("")
                                     }) {
@@ -392,7 +462,7 @@ fun TelegramScreen(
 
                         OutlinedButton(
                             onClick = onRefreshCfFromGitHub,
-                            enabled = !cfRefreshing,
+                            enabled = !cfRefreshing && config.allowPublicCfPool,
                             modifier = Modifier.fillMaxWidth(),
                             shape = MaterialTheme.shapes.medium,
                         ) {
@@ -427,7 +497,10 @@ fun TelegramScreen(
                             )
                             val customCfDirty = customCfInput.trim() != tg.customCfProxyDomainsRaw.trim()
                             FilledTonalButton(
-                                onClick = { onUpdateCustomCf(customCfInput.trim()) },
+                                onClick = {
+                                    focusManager.clearFocus()
+                                    onUpdateCustomCf(customCfInput.trim())
+                                },
                                 enabled = customCfDirty,
                                 shape = MaterialTheme.shapes.small,
                             ) {
@@ -439,7 +512,7 @@ fun TelegramScreen(
 
                         SwitchSettingRow(
                             title = "Встроенный мини-ByeDPI",
-                            subtitle = "Только для сокетов TG-прокси (без VPN)",
+                            subtitle = "Отдельный ByeDPI без VPN (при включённом YouTube уже используется общий ByeDPI)",
                             checked = tg.enableMiniByeDpi,
                             onCheckedChange = onToggleMiniByeDpi,
                         )
@@ -514,6 +587,7 @@ fun TelegramScreen(
                             FilledTonalButton(
                                 onClick = {
                                     if (parsedPort != null && isPortValid) {
+                                        focusManager.clearFocus()
                                         onUpdatePortAndDc(parsedPort, dcInput.trim())
                                     }
                                 },
@@ -522,6 +596,23 @@ fun TelegramScreen(
                             ) {
                                 Text("Применить порт и DC")
                             }
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            OutlinedButton(
+                                onClick = onRotateSecret,
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = MaterialTheme.shapes.medium,
+                            ) {
+                                Text("Сменить секрет прокси")
+                            }
+                            Text(
+                                text = "Пересоздаёт локальный ключ подключения для ссылки tg://proxy (после смены нужно заново нажать «Подключить в Telegram»)",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
                         }
                     }
                 }

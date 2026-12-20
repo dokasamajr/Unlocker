@@ -47,6 +47,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -90,6 +91,7 @@ fun YouTubeScreen(
     onUpdateCustomArgs: (String) -> Unit,
 ) {
     val statusColors = LocalStatusColors.current
+    val focusManager = LocalFocusManager.current
     val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
     val yt = config.yt
     var includeDpi16k by remember { mutableStateOf(false) }
@@ -430,7 +432,10 @@ fun YouTubeScreen(
                             val isDirty = customArgsInput.trim() != yt.customArgs.trim()
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 FilledTonalButton(
-                                    onClick = { onUpdateCustomArgs(customArgsInput.trim()) },
+                                    onClick = {
+                                        focusManager.clearFocus()
+                                        onUpdateCustomArgs(customArgsInput.trim())
+                                    },
                                     enabled = isDirty,
                                     shape = MaterialTheme.shapes.small,
                                 ) {
@@ -438,6 +443,7 @@ fun YouTubeScreen(
                                 }
                                 if (yt.customArgs.isNotBlank() || customArgsInput.isNotBlank()) {
                                     TextButton(onClick = {
+                                        focusManager.clearFocus()
                                         customArgsInput = ""
                                         onUpdateCustomArgs("")
                                     }) {

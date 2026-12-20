@@ -296,15 +296,20 @@ object MtProtoCrypto {
     }
 
     fun isValidSecretHex(raw: String): Boolean {
-        val clean = raw.trim().removePrefix("dd")
+        val clean = secretPayload(raw)
         return clean.length == 32 && clean.all {
             it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F'
         }
     }
 
     fun normalizeSecretHex(raw: String): String {
-        val clean = raw.trim().removePrefix("dd").lowercase()
-        return if (isValidSecretHex(clean)) clean else generateRandomSecretHex()
+        return if (isValidSecretHex(raw)) secretPayload(raw) else generateRandomSecretHex()
+    }
+
+    private fun secretPayload(raw: String): String {
+        val clean = raw.trim().lowercase()
+        // A 16-byte secret may itself begin with dd.
+        return if (clean.length == 34) clean.removePrefix("dd") else clean
     }
 
     fun parseDcRedirects(raw: String): Map<Int, String> {

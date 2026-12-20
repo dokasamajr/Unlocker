@@ -1,5 +1,7 @@
 package com.unlocker.app.tgws
 
+import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.Proxy
@@ -18,8 +20,16 @@ class CfDomainPool {
     private val watchdogBanUntilMs = ConcurrentHashMap<String, Long>()
     private val rapidEofTimestamps = ConcurrentHashMap<String, ArrayDeque<Long>>()
     private val rapidEofLock = Any()
+    private val tlsStallTimestamps = ArrayDeque<Long>()
+    private val tlsStallLock = Any()
     private val tlsWins = AtomicInteger(0)
     private val plainWins = AtomicInteger(0)
+
+    @Volatile
+    private var plainPreferredUntilMs: Long = 0L
+
+    @Volatile
+    private var tlsStalledUntilMs: Long = 0L
 
     @Volatile
     private var activeDomains: List<String> = ALL_DOMAINS
@@ -36,11 +46,17 @@ class CfDomainPool {
         get() = activeDomains
 
     val prefersTls: Boolean
-        get() = tlsWins.get() >= plainWins.get()
+        get() = prefersTls(System.currentTimeMillis())
+
+    internal fun prefersTls(nowMs: Long = System.currentTimeMillis()): Boolean {
+        if (nowMs < tlsStalledUntilMs) return false
+        return tlsWins.get() >= plainWins.get() || nowMs >= plainPreferredUntilMs
+    }
 
     fun loadCachedDomains(domains: List<String>) {
-        if (domains.size >= MIN_VALID_DOMAINS) {
-            activeDomains = domains.distinct()
+        val unique = domains.distinct()
+        if (unique.size in MIN_VALID_DOMAINS..MAX_VALID_DOMAINS && unique.all(::isValidDomain)) {
+            activeDomains = unique
         }
     }
 
@@ -50,8 +66,13 @@ class CfDomainPool {
         synchronized(rapidEofLock) {
             rapidEofTimestamps.clear()
         }
+        synchronized(tlsStallLock) {
+            tlsStallTimestamps.clear()
+        }
         tlsWins.set(0)
         plainWins.set(0)
+        plainPreferredUntilMs = 0L
+        tlsStalledUntilMs = 0L
         preferredDomain = null
         preferredUseSocks = false
     }
@@ -62,6 +83,13 @@ class CfDomainPool {
         synchronized(rapidEofLock) {
             rapidEofTimestamps.clear()
         }
+        synchronized(tlsStallLock) {
+            tlsStallTimestamps.clear()
+        }
+        tlsWins.set(0)
+        plainWins.set(0)
+        plainPreferredUntilMs = 0L
+        tlsStalledUntilMs = 0L
     }
 
     fun nextCandidates(customDomains: List<String>, limit: Int = 6): List<String> {
@@ -104,12 +132,25 @@ class CfDomainPool {
         }
     }
 
-    fun markSuccess(domain: String, secure: Boolean, useSocks: Boolean) {
-        if ((watchdogBanUntilMs[domain] ?: 0L) > System.currentTimeMillis()) {
+    fun markSuccess(
+        domain: String,
+        secure: Boolean,
+        useSocks: Boolean,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        if ((watchdogBanUntilMs[domain] ?: 0L) > nowMs) {
             return
         }
         cooldownUntilMs.remove(domain to secure)
-        if (secure) tlsWins.incrementAndGet() else plainWins.incrementAndGet()
+        if (secure) {
+            tlsWins.incrementAndGet()
+            plainPreferredUntilMs = 0L
+        } else {
+            val plainCount = plainWins.incrementAndGet()
+            if (plainCount > tlsWins.get()) {
+                plainPreferredUntilMs = nowMs + PLAIN_PREFER_TTL_MS
+            }
+        }
         preferredDomain = domain
         preferredUseSocks = useSocks
     }
@@ -148,6 +189,52 @@ class CfDomainPool {
         }
     }
 
+    /**
+     * Detects ISP 16 KB TSPU stalls on CF Proxy TLS:443 (where HTTP 101 succeeds,
+     * so [markSuccess] fires, and then transfer freezes around ~16 KB).
+     * Returns true when this call newly switches preference to port 80.
+     */
+    fun recordTlsSessionClose(
+        reason: String,
+        bytesUp: Long,
+        bytesDown: Long,
+        elapsedMs: Long,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean {
+        if (bytesDown >= TLS_HEALTHY_DOWN_BYTES) {
+            synchronized(tlsStallLock) {
+                tlsStallTimestamps.clear()
+            }
+            tlsStalledUntilMs = 0L
+            return false
+        }
+        val isEof = reason == "client EOF" ||
+            reason == "upstream EOF" ||
+            reason == "upstream: SocketTimeoutException"
+        val totalBytes = bytesUp + bytesDown
+        val looksLike16kStall = isEof &&
+            elapsedMs >= TLS_STALL_MIN_DURATION_MS &&
+            totalBytes in TLS_STALL_MIN_TOTAL_BYTES..TLS_STALL_MAX_TOTAL_BYTES &&
+            bytesDown <= TLS_STALL_MAX_DOWN_BYTES
+        if (!looksLike16kStall) {
+            return false
+        }
+        synchronized(tlsStallLock) {
+            while (tlsStallTimestamps.isNotEmpty() && nowMs - tlsStallTimestamps.first() > TLS_STALL_WINDOW_MS) {
+                tlsStallTimestamps.removeFirst()
+            }
+            tlsStallTimestamps.addLast(nowMs)
+            if (tlsStallTimestamps.size >= TLS_STALL_THRESHOLD) {
+                val wasAlreadyStalled = nowMs < tlsStalledUntilMs
+                tlsStalledUntilMs = nowMs + TLS_STALL_COOLDOWN_MS
+                plainPreferredUntilMs = maxOf(plainPreferredUntilMs, tlsStalledUntilMs)
+                tlsStallTimestamps.clear()
+                return !wasAlreadyStalled
+            }
+            return false
+        }
+    }
+
     fun refreshFromGitHub(
         socks: SocksEndpoint? = null,
         onUpdated: ((List<String>) -> Unit)? = null,
@@ -163,25 +250,28 @@ class CfDomainPool {
             conn.connectTimeout = 6000
             conn.readTimeout = 6000
             conn.setRequestProperty("User-Agent", "tg-ws-proxy")
-            val text = conn.inputStream.bufferedReader().use { it.readText() }
-            conn.disconnect()
-
-            val decoded = text.lineSequence()
-                .map { it.trim() }
-                .filter { it.isNotEmpty() && !it.startsWith("#") }
-                .map(::decodeDomain)
-                .filter(::isValidDomain)
-                .distinct()
-                .toList()
-
-            if (decoded.size >= MIN_VALID_DOMAINS) {
-                activeDomains = decoded
-                onUpdated?.invoke(decoded)
-                decoded.size
-            } else {
-                0
+            val text = try {
+                if (conn.responseCode !in 200..299) throw IOException("HTTP ${conn.responseCode}")
+                conn.inputStream.use { input ->
+                    val contents = ByteArrayOutputStream()
+                    val buffer = ByteArray(4096)
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        if (contents.size() + read > MAX_LIST_BYTES) throw IOException("Domain list exceeds limit")
+                        contents.write(buffer, 0, read)
+                    }
+                    contents.toString(Charsets.UTF_8.name())
+                }
+            } finally {
+                conn.disconnect()
             }
-        } catch (_: Exception) {
+            val decoded = parseDomainList(text) ?: return 0
+            activeDomains = decoded
+            onUpdated?.invoke(decoded)
+            decoded.size
+        } catch (e: IOException) {
+            com.unlocker.app.util.AppLogger.warnTg("Не удалось обновить публичный пул CF: ${e.message}")
             0
         }
     }
@@ -189,10 +279,21 @@ class CfDomainPool {
     companion object {
         private const val COOLDOWN_MS = 30_000L
         private const val WATCHDOG_COOLDOWN_MS = 120_000L
+        internal const val PLAIN_PREFER_TTL_MS = 5 * 60_000L
+        internal const val TLS_STALL_COOLDOWN_MS = 10 * 60_000L
+        private const val TLS_STALL_WINDOW_MS = 60_000L
+        private const val TLS_STALL_THRESHOLD = 2
+        private const val TLS_STALL_MIN_DURATION_MS = 6_000L
+        private const val TLS_STALL_MIN_TOTAL_BYTES = 6 * 1024L
+        private const val TLS_STALL_MAX_TOTAL_BYTES = 28 * 1024L
+        private const val TLS_STALL_MAX_DOWN_BYTES = 20 * 1024L
+        private const val TLS_HEALTHY_DOWN_BYTES = 32 * 1024L
         private const val RAPID_EOF_MAX_DURATION_MS = 20_000L
         private const val RAPID_EOF_WINDOW_MS = 45_000L
         private const val RAPID_EOF_THRESHOLD = 4
         private const val MIN_VALID_DOMAINS = 3
+        private const val MAX_VALID_DOMAINS = 2048
+        private const val MAX_LIST_BYTES = 256 * 1024
         private const val CFPROXY_DOMAINS_URL =
             "https://raw.githubusercontent.com/Flowseal/tg-ws-proxy/main/.github/cfproxy-domains.txt"
 
@@ -220,6 +321,19 @@ class CfDomainPool {
         )
 
         val ALL_DOMAINS: List<String> = ENCODED_DOMAINS.map(::decodeDomain)
+
+        internal fun parseDomainList(text: String): List<String>? {
+            val domains = LinkedHashSet<String>()
+            for (line in text.lineSequence()) {
+                val entry = line.trim()
+                if (entry.isEmpty() || entry.startsWith("#")) continue
+                val domain = decodeDomain(entry).lowercase()
+                if (!isValidDomain(domain)) return null
+                domains.add(domain)
+                if (domains.size > MAX_VALID_DOMAINS) return null
+            }
+            return domains.toList().takeIf { it.size >= MIN_VALID_DOMAINS }
+        }
 
         fun decodeDomain(encoded: String): String {
             if (!encoded.endsWith(".com")) return encoded
@@ -264,7 +378,7 @@ class CfDomainPool {
             for (label in labels) {
                 if (label.isEmpty() || label.length > 63) return false
                 if (label.first() == '-' || label.last() == '-') return false
-                if (!label.all { it.isLetterOrDigit() || it == '-' }) return false
+                if (!label.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '-' }) return false
             }
             val tld = labels.last()
             return tld.length >= 2 && tld.any { it.isLetter() }

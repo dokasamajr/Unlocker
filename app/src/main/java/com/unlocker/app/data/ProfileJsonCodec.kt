@@ -79,6 +79,7 @@ object ProfileJsonCodec {
         val tg = TgProfileSettings(
             listenPort = ((tgObj["listenPort"] as? Number)?.toInt() ?: 1443).coerceIn(1024, 65535),
             channelMode = TgChannelMode.fromId(tgObj["channelMode"] as? String),
+            privacyMode = (tgObj["privacyMode"] as? String)?.let { TgPrivacyMode.fromId(it) },
             mediaViaCfOrWorker = (tgObj["mediaViaCfOrWorker"] as? Boolean) ?: true,
             workerDomainsRaw = (tgObj["workerDomainsRaw"] as? String) ?: "",
             customCfProxyDomainsRaw = (tgObj["customCfProxyDomainsRaw"] as? String) ?: "",
@@ -130,6 +131,7 @@ object ProfileJsonCodec {
         appendLine("${inner}\"tg\": {")
         appendLine("${deep}\"listenPort\": ${p.tg.listenPort},")
         appendLine("${deep}\"channelMode\": ${quote(p.tg.channelMode.id)},")
+        p.tg.privacyMode?.let { appendLine("${deep}\"privacyMode\": ${quote(it.id)},") }
         appendLine("${deep}\"mediaViaCfOrWorker\": ${p.tg.mediaViaCfOrWorker},")
         appendLine("${deep}\"workerDomainsRaw\": ${quote(p.tg.workerDomainsRaw)},")
         appendLine("${deep}\"customCfProxyDomainsRaw\": ${quote(p.tg.customCfProxyDomainsRaw)},")

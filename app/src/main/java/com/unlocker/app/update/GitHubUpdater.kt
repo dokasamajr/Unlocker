@@ -2,9 +2,12 @@ package com.unlocker.app.update
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.core.content.FileProvider
+import com.unlocker.app.BuildConfig
 import com.unlocker.app.data.ProfileJsonCodec
-import com.unlocker.app.util.AppLogger
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
@@ -58,7 +61,11 @@ object GitHubUpdater {
         return clean.split('.').mapNotNull { it.trim().toIntOrNull() }
     }
 
-    fun checkLatestRelease(repoSlug: String, currentVersion: String): UpdateCheckResult {
+    fun checkLatestRelease(
+        repoSlug: String,
+        currentVersion: String,
+        includeApk: Boolean = BuildConfig.ENABLE_APK_UPDATES,
+    ): UpdateCheckResult {
         val cleanRepo = repoSlug.trim().removePrefix("https://github.com/").trim('/')
         if (!cleanRepo.contains('/') || cleanRepo.split('/').size != 2) {
             return UpdateCheckResult.Error("Укажите репозиторий в формате owner/repo")
@@ -93,6 +100,9 @@ object GitHubUpdater {
 
             if (!isNewerVersion(currentVersion, tagName)) {
                 return UpdateCheckResult.UpToDate(currentVersion)
+            }
+            if (!includeApk) {
+                return UpdateCheckResult.UpdateAvailable(ReleaseInfo(tagName, title, body, "", null))
             }
 
             val assets = (obj["assets"] as? List<*>).orEmpty().mapNotNull { it as? Map<*, *> }
@@ -168,60 +178,102 @@ object GitHubUpdater {
         release: ReleaseInfo,
         onProgress: (Float) -> Unit,
     ): Result<Intent> = runCatching {
+        check(BuildConfig.ENABLE_APK_UPDATES) { "Установка обновлений отключена в этой сборке" }
         require(isAllowedDownloadUrl(release.apkUrl)) { "Небезопасная ссылка загрузки APK" }
+        val expected = release.expectedSha256?.takeIf { sha256HexRegex.matches(it) }
+            ?: throw SecurityException("В релизе отсутствует контрольная сумма SHA-256 APK")
         val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
-        val targetFile = File(updatesDir, "unlocker-update.apk")
-        if (targetFile.exists()) targetFile.delete()
-
-        val conn = (URL(release.apkUrl).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 10_000
-            readTimeout = 15_000
-            instanceFollowRedirects = true
-            setRequestProperty("User-Agent", "Unlocker-Android")
-        }
-        val code = conn.responseCode
-        if (code !in 200..299) {
-            conn.disconnect()
-            throw IllegalStateException("Ошибка загрузки APK: HTTP $code")
-        }
-
-        val totalBytes = conn.contentLengthLong
-        val digest = MessageDigest.getInstance("SHA-256")
-        var downloaded = 0L
-
-        conn.inputStream.use { inp ->
-            targetFile.outputStream().use { out ->
-                val buf = ByteArray(16 * 1024)
-                while (true) {
-                    val n = inp.read(buf)
-                    if (n < 0) break
-                    digest.update(buf, 0, n)
-                    out.write(buf, 0, n)
-                    downloaded += n
-                    if (totalBytes > 0L) {
-                        onProgress((downloaded.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f))
+        updatesDir.listFiles { file ->
+            file.name.startsWith("unlocker-update-") && file.name.endsWith(".apk")
+        }?.forEach { it.delete() }
+        val targetFile = File.createTempFile("unlocker-update-", ".apk", updatesDir)
+        try {
+            val conn = (URL(release.apkUrl).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 10_000
+                readTimeout = 15_000
+                setRequestProperty("User-Agent", "Unlocker-Android")
+            }
+            val digest = MessageDigest.getInstance("SHA-256")
+            try {
+                val code = conn.responseCode
+                check(code in 200..299) { "Ошибка загрузки APK: HTTP $code" }
+                val totalBytes = conn.contentLengthLong
+                check(totalBytes <= MAX_APK_BYTES) { "APK превышает допустимый размер" }
+                conn.inputStream.use { input ->
+                    targetFile.outputStream().use { output ->
+                        val buffer = ByteArray(16 * 1024)
+                        var downloaded = 0L
+                        while (true) {
+                            val count = input.read(buffer)
+                            if (count < 0) break
+                            downloaded += count
+                            check(downloaded <= MAX_APK_BYTES) { "APK превышает допустимый размер" }
+                            digest.update(buffer, 0, count)
+                            output.write(buffer, 0, count)
+                            if (totalBytes > 0) {
+                                onProgress((downloaded.toFloat() / totalBytes).coerceIn(0f, 1f))
+                            }
+                        }
                     }
                 }
+            } finally {
+                conn.disconnect()
             }
-        }
-        conn.disconnect()
 
-        val actualSha256 = digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xFF) }
-        val expected = release.expectedSha256
-        if (!expected.isNullOrBlank() && !expected.equals(actualSha256, ignoreCase = true)) {
+            val actual = digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+            if (!expected.equals(actual, ignoreCase = true)) {
+                throw SecurityException("Не совпала контрольная сумма SHA-256 APK")
+            }
+            verifyPackage(context, targetFile)
+            val contentUri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", targetFile)
+            val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(contentUri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            val installer = context.packageManager.resolveActivity(
+                installIntent,
+                PackageManager.MATCH_SYSTEM_ONLY or PackageManager.MATCH_DEFAULT_ONLY,
+            )
+                ?: throw IllegalStateException("Системный установщик APK недоступен")
+            installIntent.setPackage(installer.activityInfo.packageName)
+        } catch (e: Exception) {
             targetFile.delete()
-            throw SecurityException("Не совпала контрольная сумма SHA-256 APK")
-        }
-
-        AppLogger.info("APK обновления загружен (${downloaded / 1024} КБ, sha256=${actualSha256.take(12)}…)")
-        val contentUri = FileProvider.getUriForFile(
-            context,
-            "${context.packageName}.fileprovider",
-            targetFile,
-        )
-        Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(contentUri, "application/vnd.android.package-archive")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            throw e
         }
     }
+
+    private const val MAX_APK_BYTES = 256L * 1024 * 1024
+
+    @Suppress("DEPRECATION")
+    private fun verifyPackage(context: Context, apk: File) {
+        val pm = context.packageManager
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            PackageManager.GET_SIGNING_CERTIFICATES
+        } else {
+            PackageManager.GET_SIGNATURES
+        }
+        val candidate = pm.getPackageArchiveInfo(apk.absolutePath, flags)
+            ?: throw SecurityException("Не удалось прочитать пакет обновления")
+        val installed = pm.getPackageInfo(context.packageName, flags)
+        if (candidate.packageName != installed.packageName || versionCode(candidate) <= versionCode(installed)) {
+            throw SecurityException("APK должен содержать более новую версию установленного пакета")
+        }
+        val trusted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val current = installed.signingInfo?.apkContentsSigners.orEmpty().toSet()
+            val next = candidate.signingInfo
+            current.isNotEmpty() && next != null && (
+                current == next.apkContentsSigners.orEmpty().toSet() ||
+                    (current.size == 1 && !next.hasMultipleSigners() &&
+                        current.single() in next.signingCertificateHistory.orEmpty())
+                )
+        } else {
+            val current = installed.signatures.orEmpty().toSet()
+            current.isNotEmpty() && current == candidate.signatures.orEmpty().toSet()
+        }
+        if (!trusted) throw SecurityException("Подпись APK несовместима с установленным приложением")
+    }
+
+    @Suppress("DEPRECATION")
+    private fun versionCode(info: PackageInfo): Long =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.longVersionCode else info.versionCode.toLong()
 }

@@ -548,13 +548,14 @@ object UnlockerEngineManager {
             customCfDomainsProvider = {
                 CfDomainPool.coerceDomainList(repo.config.value.tg.customCfProxyDomainsRaw)
             },
-            enablePublicCfPoolProvider = { repo.config.value.tg.enablePublicCfPool },
-            disableSecureProvider = { repo.config.value.tg.disableSecurePort80 },
+            enablePublicCfPoolProvider = { repo.config.value.allowPublicCfPool },
+            allowPlainWebSocketProvider = { repo.config.value.allowPlainWebSocket },
+            preferPlainOnlyProvider = { repo.config.value.tg.disableSecurePort80 },
             channelModeProvider = { repo.config.value.tg.channelMode },
             mediaViaCfOrWorkerProvider = { repo.config.value.tg.mediaViaCfOrWorker },
             socksEndpointProvider = {
                 val cur = repo.config.value
-                if (!cur.enableYouTube && cur.tg.enableMiniByeDpi && ByeDpiBridge.isRunning) {
+                if (ByeDpiBridge.isRunning && (cur.enableYouTube || cur.tg.enableMiniByeDpi)) {
                     SocksEndpoint("127.0.0.1", ByeDpiBridge.activePort)
                 } else {
                     null

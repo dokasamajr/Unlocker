@@ -4,7 +4,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import com.unlocker.app.data.TgChannelMode
-import com.unlocker.app.data.TgProfileSettings
+import com.unlocker.app.data.UnlockerConfig
 import com.unlocker.app.nativebridge.ByeDpiBridge
 import com.unlocker.app.nativebridge.MiniDpiPreset
 import com.unlocker.app.tgws.CfDomainPool
@@ -64,15 +64,17 @@ object TgDiagnosticsRunner {
     suspend fun runDiagnostics(
         context: Context,
         diagScope: CoroutineScope,
-        cfg: TgProfileSettings,
-        cachedCfDomains: List<String> = emptyList(),
+        config: UnlockerConfig,
         onProgress: (TgDiagProgress) -> Unit,
     ): TgDiagProgress {
         val networkLabel = describeActiveNetwork(context)
+        val cfg = config.tg
+        val cachedCfDomains = config.cachedCfDomains
         val workers = CfDomainPool.coerceDomainList(cfg.workerDomainsRaw)
         val customCf = CfDomainPool.coerceDomainList(cfg.customCfProxyDomainsRaw)
         val cfSample = when {
             customCf.isNotEmpty() -> customCf.take(2)
+            !config.allowPublicCfPool -> emptyList()
             cachedCfDomains.isNotEmpty() -> cachedCfDomains.take(2)
             else -> CfDomainPool.ALL_DOMAINS.take(2)
         }
@@ -204,22 +206,23 @@ object TgDiagnosticsRunner {
                         )
                     )
                 }
-                val firstCf = cfSample.first()
-                val firstCfHost = "kws2.$firstCf"
-                add(
-                    ProbePlan(
-                        id = "cf_443_${preset.id}",
-                        group = ChannelProbeGroup.CF_PROXY,
-                        title = "CF ($firstCf) WSS:443 + ${preset.shortName}",
-                        connectHost = firstCfHost,
-                        domainHeader = firstCfHost,
-                        path = "/apiws",
-                        sniHost = firstCfHost,
-                        verifyHostname = firstCfHost,
-                        secure = true,
-                        preset = preset,
+                cfSample.firstOrNull()?.let { firstCf ->
+                    val firstCfHost = "kws2.$firstCf"
+                    add(
+                        ProbePlan(
+                            id = "cf_443_${preset.id}",
+                            group = ChannelProbeGroup.CF_PROXY,
+                            title = "CF ($firstCf) WSS:443 + ${preset.shortName}",
+                            connectHost = firstCfHost,
+                            domainHeader = firstCfHost,
+                            path = "/apiws",
+                            sniHost = firstCfHost,
+                            verifyHostname = firstCfHost,
+                            secure = true,
+                            preset = preset,
+                        )
                     )
-                )
+                }
                 add(
                     ProbePlan(
                         id = "direct_443_${preset.id}",
@@ -235,7 +238,7 @@ object TgDiagnosticsRunner {
                     )
                 )
             }
-        }
+        }.filter { it.secure || config.allowPlainWebSocket }
 
         val collected = mutableListOf<ChannelProbeResult>()
         var activePreset: MiniDpiPreset? = null
@@ -364,7 +367,7 @@ object TgDiagnosticsRunner {
         }
 
         val rec = buildRecommendation(collected, hasWorker = workers.isNotEmpty())
-        val report = formatReport(networkLabel, collected, rec, cfg)
+        val report = formatReport(networkLabel, collected, rec)
         AppLogger.infoTg("Диагностика завершена: ${rec.summary}")
 
         return TgDiagProgress(
@@ -401,7 +404,7 @@ object TgDiagnosticsRunner {
         }
 
         val workerPlainOk = results.filter { it.group == ChannelProbeGroup.CF_WORKER && !it.usesMiniDpi && it.ok }
-            .minByOrNull { it.latencyMs }
+            .minWithOrNull(compareBy<ChannelProbeResult> { it.usesPort80 }.thenBy { it.latencyMs })
         if (workerPlainOk != null) {
             return RecommendedConfigPatch(
                 channelMode = TgChannelMode.CF_WORKER,
@@ -413,7 +416,7 @@ object TgDiagnosticsRunner {
         }
 
         val cfPlainOk = results.filter { it.group == ChannelProbeGroup.CF_PROXY && !it.usesMiniDpi && it.ok }
-            .minByOrNull { it.latencyMs }
+            .minWithOrNull(compareBy<ChannelProbeResult> { it.usesPort80 }.thenBy { it.latencyMs })
         if (cfPlainOk != null) {
             return RecommendedConfigPatch(
                 channelMode = TgChannelMode.CF_PROXY,
@@ -481,13 +484,11 @@ object TgDiagnosticsRunner {
         networkLabel: String,
         results: List<ChannelProbeResult>,
         rec: RecommendedConfigPatch,
-        cfg: TgProfileSettings,
     ): String {
         val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
         return buildString {
             appendLine("=== Unlocker Telegram Channel Diagnostics ===")
             appendLine("Time: $ts | Network: $networkLabel")
-            appendLine("Worker: ${cfg.workerDomainsRaw.ifBlank { "<none>" }} | CustomCF: ${cfg.customCfProxyDomainsRaw.ifBlank { "<none>" }}")
             appendLine("Recommendation: ${rec.summary}")
             appendLine()
             for (r in results) {

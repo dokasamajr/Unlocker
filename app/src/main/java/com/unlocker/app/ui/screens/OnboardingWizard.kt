@@ -30,6 +30,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -58,6 +59,7 @@ import androidx.compose.ui.unit.dp
 import com.unlocker.app.data.NetworkAutoBind
 import com.unlocker.app.data.ProfileIcon
 import com.unlocker.app.data.QuicMode
+import com.unlocker.app.data.TgPrivacyMode
 import com.unlocker.app.data.UnlockerConfig
 import com.unlocker.app.data.UnlockerProfile
 import com.unlocker.app.data.UnlockerSettingsRepository
@@ -68,6 +70,7 @@ import com.unlocker.app.service.ActiveNetworkType
 import com.unlocker.app.service.UnlockerController
 import com.unlocker.app.ui.components.AdaptiveContentColumn
 import com.unlocker.app.ui.components.BrandTitle
+import com.unlocker.app.ui.components.RadioListRow
 import com.unlocker.app.ui.components.SectionCard
 import com.unlocker.app.ui.components.StatusPill
 import com.unlocker.app.ui.components.SwitchSettingRow
@@ -210,8 +213,7 @@ fun OnboardingWizard(
                     val tgRes = TgDiagnosticsRunner.runDiagnostics(
                         context = context,
                         diagScope = this,
-                        cfg = config.tg,
-                        cachedCfDomains = config.cachedCfDomains,
+                        config = repo.config.value,
                     ) { p ->
                         val frac = if (p.totalSteps > 0) p.currentStep.toFloat() / p.totalSteps else 0f
                         diagProgress = (completedPhases + frac) / totalPhases.coerceAtLeast(1)
@@ -223,7 +225,7 @@ fun OnboardingWizard(
                             it.copy(
                                 tg = it.tg.copy(
                                     channelMode = patch.channelMode,
-                                    disableSecurePort80 = patch.disableSecurePort80,
+                                    disableSecurePort80 = it.allowPlainWebSocket && patch.disableSecurePort80,
                                     enableMiniByeDpi = patch.enableMiniByeDpi,
                                     miniDpiPreset = patch.miniDpiPreset ?: it.tg.miniDpiPreset,
                                 ),
@@ -375,6 +377,30 @@ fun OnboardingWizard(
                                 selected = selected,
                                 onClick = { chosenTarget = target },
                             )
+                        }
+                        if (chosenTarget.tg) {
+                            Spacer(modifier = Modifier.height(4.dp))
+                            SectionCard {
+                                Column {
+                                    Text(
+                                        text = "Конфиденциальность Telegram",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                    )
+                                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                                    TgPrivacyMode.entries.forEachIndexed { idx, mode ->
+                                        RadioListRow(
+                                            title = mode.label,
+                                            subtitle = mode.description,
+                                            selected = config.tgPrivacyMode == mode,
+                                            onClick = { repo.update { it.copy(tgPrivacyMode = mode) } },
+                                        )
+                                        if (idx < TgPrivacyMode.entries.lastIndex) {
+                                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                                        }
+                                    }
+                                }
+                            }
                         }
                         Spacer(modifier = Modifier.height(8.dp))
                         Button(

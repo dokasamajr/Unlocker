@@ -211,11 +211,12 @@ object UnlockerController {
     }
 
     fun refreshCfDomainsNow(context: Context): Int {
+        val repo = UnlockerSettingsRepository.getInstance(context)
+        if (!repo.config.value.allowPublicCfPool) return 0
         val srv = activeProxyServer
         if (srv != null) {
             return srv.forceRefreshCfDomains()
         }
-        val repo = UnlockerSettingsRepository.getInstance(context)
         val pool = CfDomainPool()
         val count = pool.refreshFromGitHub(socks = null) { decoded ->
             repo.updateCachedCfDomains(decoded)

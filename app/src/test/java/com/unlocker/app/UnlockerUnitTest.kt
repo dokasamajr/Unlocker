@@ -5,7 +5,9 @@ import com.unlocker.app.data.ProfileIcon
 import com.unlocker.app.data.ProfileJsonCodec
 import com.unlocker.app.data.QuicMode
 import com.unlocker.app.data.TgChannelMode
+import com.unlocker.app.data.TgPrivacyMode
 import com.unlocker.app.data.TgProfileSettings
+import com.unlocker.app.data.UnlockerConfig
 import com.unlocker.app.data.UnlockerProfile
 import com.unlocker.app.data.VpnRoutingMode
 import com.unlocker.app.data.YtProfileSettings
@@ -36,6 +38,7 @@ import com.unlocker.app.tgws.MtProtoCrypto
 import com.unlocker.app.tgws.RawWebSocketClient
 import com.unlocker.app.tgws.TgWsProxyServer
 import com.unlocker.app.update.GitHubUpdater
+import com.unlocker.app.util.AppLogger
 import com.unlocker.app.util.UptimeFormatter
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
@@ -52,6 +55,268 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 class UnlockerUnitTest {
+
+    @Test
+    fun telegramPrivacyDefaultsPreserveLegacyConnectivity() {
+        assertEquals(TgPrivacyMode.BALANCED, TgPrivacyMode.fromPreferences(null, false))
+        assertEquals(TgPrivacyMode.MAXIMUM_COMPATIBILITY, TgPrivacyMode.fromPreferences(null, true))
+        assertEquals(TgPrivacyMode.PRIVATE, TgPrivacyMode.fromPreferences("unknown", true))
+        for (mode in TgPrivacyMode.entries) {
+            assertEquals(mode, TgPrivacyMode.fromPreferences(mode.id, true))
+        }
+    }
+
+    @Test
+    fun telegramProfilesCanOnlyRestrictDevicePolicy() {
+        val config = UnlockerConfig(tgSecretHex = "00".repeat(16))
+        assertTrue(config.allowPublicCfPool)
+        assertFalse(config.allowPlainWebSocket)
+        val compatible = config.copy(tgPrivacyMode = TgPrivacyMode.MAXIMUM_COMPATIBILITY)
+        assertTrue(compatible.allowPlainWebSocket)
+        assertFalse(compatible.copy(tg = config.tg.copy(enablePublicCfPool = false)).allowPublicCfPool)
+
+        for (mode in TgPrivacyMode.entries) {
+            val profile = UnlockerProfile("test", "Test", tg = config.tg.copy(privacyMode = mode))
+            val json = ProfileJsonCodec.encodeProfilesJson(listOf(profile))
+            val imported = ProfileJsonCodec.decodeProfilesJson(json).getOrThrow().single()
+            assertEquals(profile, imported)
+            val privateDevice = config.copy(tgPrivacyMode = TgPrivacyMode.PRIVATE, tg = imported.tg)
+            assertFalse(privateDevice.allowPublicCfPool)
+            assertFalse(privateDevice.allowPlainWebSocket)
+            val permissiveDevice = compatible.copy(tg = imported.tg)
+            assertEquals(mode != TgPrivacyMode.PRIVATE, permissiveDevice.allowPublicCfPool)
+            assertEquals(mode == TgPrivacyMode.MAXIMUM_COMPATIBILITY, permissiveDevice.allowPlainWebSocket)
+        }
+    }
+
+    @Test
+    fun cloudflareDomainListsRequireUniqueValidDomains() {
+        val valid = "# Public relays\nalpha.example\nbeta.example\ngamma.example\nALPHA.example"
+        assertEquals(
+            listOf("alpha.example", "beta.example", "gamma.example"),
+            CfDomainPool.parseDomainList(valid),
+        )
+        assertNull(CfDomainPool.parseDomainList("alpha.example\nALPHA.example\nbeta.example"))
+        assertNull(CfDomainPool.parseDomainList("$valid\ninvalid domain"))
+    }
+
+    @Test
+    fun telegramSecretCanStartWithTheTransportPrefix() {
+        val secret = "dd" + "ab".repeat(15)
+        assertTrue(MtProtoCrypto.isValidSecretHex(secret))
+        assertEquals(secret, MtProtoCrypto.normalizeSecretHex(secret))
+        assertEquals(secret, MtProtoCrypto.normalizeSecretHex("DD" + secret))
+    }
+
+    @Test
+    fun tgDiagnosticsPrefersTlsOverFasterPort80() {
+        val fasterPort80ButTlsWorks = TgDiagnosticsRunner.buildRecommendation(
+            results = listOf(
+                ChannelProbeResult("direct_normal", ChannelProbeGroup.DIRECT_WS, "Direct", "x", ok = false, latencyMs = 4500, detail = "Timeout"),
+                ChannelProbeResult("cf_0_80", ChannelProbeGroup.CF_PROXY, "CF #1 WS:80", "x", ok = true, latencyMs = 45, detail = "OK", usesPort80 = true),
+                ChannelProbeResult("cf_0_443", ChannelProbeGroup.CF_PROXY, "CF #1 WSS:443", "x", ok = true, latencyMs = 190, detail = "OK", usesPort80 = false),
+            ),
+            hasWorker = false,
+        )
+        assertEquals(TgChannelMode.CF_PROXY, fasterPort80ButTlsWorks.channelMode)
+        assertFalse(fasterPort80ButTlsWorks.disableSecurePort80)
+
+        val workerTlsPreferred = TgDiagnosticsRunner.buildRecommendation(
+            results = listOf(
+                ChannelProbeResult("worker_80", ChannelProbeGroup.CF_WORKER, "Worker WS:80", "x", ok = true, latencyMs = 30, detail = "OK", usesPort80 = true),
+                ChannelProbeResult("worker_443", ChannelProbeGroup.CF_WORKER, "Worker WSS:443", "x", ok = true, latencyMs = 150, detail = "OK", usesPort80 = false),
+            ),
+            hasWorker = true,
+        )
+        assertEquals(TgChannelMode.CF_WORKER, workerTlsPreferred.channelMode)
+        assertFalse(workerTlsPreferred.disableSecurePort80)
+
+        val onlyPort80Works = TgDiagnosticsRunner.buildRecommendation(
+            results = listOf(
+                ChannelProbeResult("cf_0_443", ChannelProbeGroup.CF_PROXY, "CF #1 WSS:443", "x", ok = false, latencyMs = 3500, detail = "Reset", usesPort80 = false),
+                ChannelProbeResult("cf_0_80", ChannelProbeGroup.CF_PROXY, "CF #1 WS:80", "x", ok = true, latencyMs = 95, detail = "OK", usesPort80 = true),
+            ),
+            hasWorker = false,
+        )
+        assertEquals(TgChannelMode.CF_PROXY, onlyPort80Works.channelMode)
+        assertTrue(onlyPort80Works.disableSecurePort80)
+    }
+
+    @Test
+    fun cfDomainPoolPlainPreferenceExpiresAfterTtl() {
+        val pool = CfDomainPool()
+        val t0 = 1_700_000_000_000L
+        assertTrue(pool.prefersTls(t0))
+
+        pool.markSuccess("pclead.co.uk", secure = false, useSocks = false, nowMs = t0)
+        assertFalse(pool.prefersTls(t0 + 10_000L))
+        assertTrue(pool.prefersTls(t0 + CfDomainPool.PLAIN_PREFER_TTL_MS))
+
+        pool.markSuccess("pclead.co.uk", secure = false, useSocks = false, nowMs = t0 + CfDomainPool.PLAIN_PREFER_TTL_MS)
+        assertFalse(pool.prefersTls(t0 + CfDomainPool.PLAIN_PREFER_TTL_MS + 1_000L))
+        pool.clearCooldowns()
+        assertTrue(pool.prefersTls(t0 + CfDomainPool.PLAIN_PREFER_TTL_MS + 1_000L))
+    }
+
+    @Test
+    fun cfDomainPoolDetectsTls16kStallAndRecoversOnHealthyTransferOrExpiry() {
+        val pool = CfDomainPool()
+        val t0 = 1_700_000_000_000L
+        pool.markSuccess("offshor.co.uk", secure = true, useSocks = true, nowMs = t0)
+        pool.markSuccess("offshor.co.uk", secure = true, useSocks = true, nowMs = t0 + 1_000L)
+        assertTrue(pool.prefersTls(t0 + 2_000L))
+
+        // Tiny idle EOF sessions must NOT trigger 16 KB stall detection.
+        assertFalse(
+            pool.recordTlsSessionClose(
+                reason = "client EOF",
+                bytesUp = 451L,
+                bytesDown = 188L,
+                elapsedMs = 52_500L,
+                nowMs = t0 + 5_000L,
+            )
+        )
+        assertFalse(
+            pool.recordTlsSessionClose(
+                reason = "client EOF",
+                bytesUp = 451L,
+                bytesDown = 188L,
+                elapsedMs = 52_500L,
+                nowMs = t0 + 6_000L,
+            )
+        )
+        assertTrue(pool.prefersTls(t0 + 6_000L))
+
+        // Two 16 KB-like stalls within 60s switch preference to port 80.
+        assertFalse(
+            pool.recordTlsSessionClose(
+                reason = "client EOF",
+                bytesUp = 14L * 1024L,
+                bytesDown = 2_560L,
+                elapsedMs = 24_000L,
+                nowMs = t0 + 20_000L,
+            )
+        )
+        assertTrue(
+            pool.recordTlsSessionClose(
+                reason = "client EOF",
+                bytesUp = (13.7 * 1024.0).toLong(),
+                bytesDown = (3.6 * 1024.0).toLong(),
+                elapsedMs = 24_000L,
+                nowMs = t0 + 25_000L,
+            )
+        )
+        assertFalse(pool.prefersTls(t0 + 25_000L))
+
+        // In-flight handshake success on TLS:443 must NOT defeat active stall cooldown.
+        pool.markSuccess("offshor.co.uk", secure = true, useSocks = true, nowMs = t0 + 26_000L)
+        assertFalse(pool.prefersTls(t0 + 26_000L))
+
+        // After TLS_STALL_COOLDOWN_MS expires, TLS is preferred again.
+        assertTrue(pool.prefersTls(t0 + 25_000L + CfDomainPool.TLS_STALL_COOLDOWN_MS))
+
+        // Healthy transfer immediately clears an active stall.
+        val t1 = t0 + 25_000L + CfDomainPool.TLS_STALL_COOLDOWN_MS + 10_000L
+        assertFalse(pool.recordTlsSessionClose("client EOF", 14L * 1024L, 2_500L, 20_000L, t1))
+        assertTrue(pool.recordTlsSessionClose("client EOF", 12L * 1024L, 9_900L, 14_700L, t1 + 5_000L))
+        assertFalse(pool.prefersTls(t1 + 5_000L))
+        assertFalse(pool.recordTlsSessionClose("client EOF", 10L * 1024L, 48L * 1024L, 8_000L, t1 + 6_000L))
+        assertTrue(pool.prefersTls(t1 + 6_000L))
+
+        // clearCooldowns() also clears an active stall.
+        assertFalse(pool.recordTlsSessionClose("client EOF", 14L * 1024L, 2_500L, 20_000L, t1 + 10_000L))
+        assertTrue(pool.recordTlsSessionClose("client EOF", 12L * 1024L, 9_900L, 14_700L, t1 + 15_000L))
+        assertFalse(pool.prefersTls(t1 + 15_000L))
+        pool.clearCooldowns()
+        assertTrue(pool.prefersTls(t1 + 15_000L))
+    }
+
+    @Test
+    fun directWsIpCooldownIsolatesMediaFromChats() {
+        val server = TgWsProxyServer(secretHex = "00".repeat(16))
+        val t0 = 20_000L
+        server.recordDirectWsIpFailure("149.154.167.220", isMedia = true, nowMs = t0)
+        server.recordDirectWsIpFailure("149.154.167.220", isMedia = true, nowMs = t0 + 500L)
+
+        assertTrue(server.isDirectWsIpInCooldown("149.154.167.220", isMedia = true, nowMs = t0 + 1_000L))
+        assertFalse(server.isDirectWsIpInCooldown("149.154.167.220", isMedia = false, nowMs = t0 + 1_000L))
+
+        server.recordDirectWsIpSuccess("149.154.167.220", isMedia = true, nowMs = t0 + 2_000L)
+        assertFalse(server.isDirectWsIpInCooldown("149.154.167.220", isMedia = true, nowMs = t0 + 2_000L))
+    }
+
+    @Test
+    fun mediaRoutingRespectsPrivacyModeAndStallFallback() {
+        // Private mode without custom Worker / custom CF domains never routes ahead of Direct WS.
+        assertFalse(
+            TgWsProxyServer.shouldRouteMediaBeforeDirectWs(
+                mediaViaCfOrWorker = true,
+                isMedia = true,
+                isTestDc = false,
+                hasCustomWorker = false,
+                canCfProxy = false,
+                directMediaStalled = true,
+            )
+        )
+        // Balanced / MaxCompat with mediaViaCfOrWorker enabled routes media via CF/Worker immediately.
+        assertTrue(
+            TgWsProxyServer.shouldRouteMediaBeforeDirectWs(
+                mediaViaCfOrWorker = true,
+                isMedia = true,
+                isTestDc = false,
+                hasCustomWorker = false,
+                canCfProxy = true,
+                directMediaStalled = false,
+            )
+        )
+        // With mediaViaCfOrWorker disabled, try Direct WS first until stall occurs.
+        assertFalse(
+            TgWsProxyServer.shouldRouteMediaBeforeDirectWs(
+                mediaViaCfOrWorker = false,
+                isMedia = true,
+                isTestDc = false,
+                hasCustomWorker = false,
+                canCfProxy = true,
+                directMediaStalled = false,
+            )
+        )
+        assertTrue(
+            TgWsProxyServer.shouldRouteMediaBeforeDirectWs(
+                mediaViaCfOrWorker = false,
+                isMedia = true,
+                isTestDc = false,
+                hasCustomWorker = false,
+                canCfProxy = true,
+                directMediaStalled = true,
+            )
+        )
+        // Test DC never routes ahead of Direct WS.
+        assertFalse(
+            TgWsProxyServer.shouldRouteMediaBeforeDirectWs(
+                mediaViaCfOrWorker = true,
+                isMedia = true,
+                isTestDc = true,
+                hasCustomWorker = true,
+                canCfProxy = true,
+                directMediaStalled = true,
+            )
+        )
+    }
+
+    @Test
+    fun appLoggerRedactsTelegramEndpointsWithoutCorruptingMetricsOrExceptions() {
+        val line = "[12:00:00] [TG] [INFO] DC2 → CF Proxy (kws2.example.co.uk:443), 149.154.167.220:443, my.workers.dev, ALPHA.EXAMPLE: ↑12.3KB ↓1.4MB за 10.2с v1.0.1 java.net.SocketTimeoutException"
+        val redacted = AppLogger.redactTelegramEndpoints(line)
+        assertFalse(redacted.contains("kws2.example.co.uk"))
+        assertFalse(redacted.contains("149.154.167.220"))
+        assertFalse(redacted.contains("my.workers.dev"))
+        assertFalse(redacted.contains("ALPHA.EXAMPLE"))
+        assertTrue(redacted.contains("12.3KB"))
+        assertTrue(redacted.contains("1.4MB"))
+        assertTrue(redacted.contains("10.2с"))
+        assertTrue(redacted.contains("v1.0.1"))
+        assertTrue(redacted.contains("java.net.SocketTimeoutException"))
+    }
 
     @Test
     fun strategiesAndMiniPresetsAreSeccompSafe() {

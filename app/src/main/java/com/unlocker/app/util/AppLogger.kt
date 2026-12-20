@@ -33,6 +33,9 @@ data class LogEntry(
 object AppLogger {
     private const val TAG = "Unlocker"
     private const val MAX_LINES = 500
+    private val ipv4Pattern = Regex("""\b(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}\b""")
+    private val hostPattern = Regex("""\b(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?\.)+[a-zA-Z]{2,24}\b""")
+    private val safePackagePrefixes = listOf("java.", "javax.", "kotlin.", "kotlinx.", "android.", "androidx.", "com.unlocker.")
     private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
     private val lock = Any()
     private val buffer = ArrayDeque<LogEntry>(MAX_LINES)
@@ -70,8 +73,21 @@ object AppLogger {
             appendLine(header.trimEnd())
             appendLine("--- LOGS (${snapshot.size}) ---")
             for (entry in snapshot) {
-                appendLine(entry.formatLine())
+                val line = entry.formatLine()
+                appendLine(if (entry.category == LogCategory.TG) redactTelegramEndpoints(line) else line)
             }
+        }
+    }
+
+    fun redactTelegramEndpoints(text: String): String {
+        val noIp = ipv4Pattern.replace(text, "<адрес скрыт>")
+        return hostPattern.replace(noIp) { match ->
+            val value = match.value
+            val lower = value.lowercase(Locale.ROOT)
+            val isSafePkg = safePackagePrefixes.any { lower.startsWith(it) }
+            val lastLabel = value.substringAfterLast('.')
+            val hasMixedCase = lastLabel.any { it.isLowerCase() } && lastLabel.any { it.isUpperCase() }
+            if (isSafePkg || hasMixedCase) value else "<адрес скрыт>"
         }
     }
 

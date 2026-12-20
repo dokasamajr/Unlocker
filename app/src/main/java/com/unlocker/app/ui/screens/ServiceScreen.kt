@@ -419,13 +419,19 @@ fun ServiceScreen(
                                                 .height(7.dp),
                                             strokeCap = StrokeCap.Round,
                                         )
-                                    } else {
+                                    } else if (com.unlocker.app.BuildConfig.ENABLE_APK_UPDATES) {
                                         Button(
                                             onClick = { onDownloadAndInstall(updateStatus.release) },
                                             shape = MaterialTheme.shapes.small,
                                         ) {
                                             Text("Скачать и установить")
                                         }
+                                    } else {
+                                        Text(
+                                            text = "Соберите новую версию из исходного кода.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = statusColors.onInfoContainer,
+                                        )
                                     }
                                 }
                             }

@@ -1,11 +1,13 @@
 package com.unlocker.app.ui
 
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.PersistableBundle
 import android.provider.Settings
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -52,6 +54,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.unlocker.app.BuildConfig
@@ -68,6 +71,7 @@ import com.unlocker.app.dpi.DpiStrategy
 import com.unlocker.app.service.EngineStatus
 import com.unlocker.app.service.UnlockerController
 import com.unlocker.app.service.UnlockerStateHolder
+import com.unlocker.app.tgws.MtProtoCrypto
 import com.unlocker.app.ui.icons.UnlockerIcons
 import com.unlocker.app.ui.screens.HomeScreen
 import com.unlocker.app.ui.screens.OnboardingWizard
@@ -117,6 +121,8 @@ fun UnlockerAppRoot(
 
     var tgDiag by remember { mutableStateOf(TgDiagProgress()) }
     var tgDiagJob by remember { mutableStateOf<Job?>(null) }
+    var showManualTgSetup by remember { mutableStateOf(false) }
+    var showRotateTgSecret by remember { mutableStateOf(false) }
     var cfRefreshing by remember { mutableStateOf(false) }
 
     var doctorRefreshTick by remember { mutableIntStateOf(0) }
@@ -203,6 +209,10 @@ fun UnlockerAppRoot(
     }
 
     val pagerState = rememberPagerState(pageCount = { 4 })
+    val focusManager = LocalFocusManager.current
+    LaunchedEffect(pagerState.currentPage) {
+        focusManager.clearFocus(force = true)
+    }
     val tabs = remember {
         listOf(
             NavTab("Главная", UnlockerIcons.Home),
@@ -218,24 +228,30 @@ fun UnlockerAppRoot(
 
     val availableRelease = (updateStatus as? UpdateCheckResult.UpdateAvailable)?.release
 
-    fun copyToClipboard(label: String, text: String, toast: String) {
+    fun copyToClipboard(label: String, text: String, toast: String, sensitive: Boolean = false) {
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText(label, text))
+        val clip = ClipData.newPlainText(label, text)
+        if (sensitive) {
+            clip.description.extras = PersistableBundle().apply {
+                putBoolean("android.content.extra.IS_SENSITIVE", true)
+            }
+        }
+        cm.setPrimaryClip(clip)
         showSnack(toast)
     }
 
     fun openTelegramProxyLink(cfg: UnlockerConfig) {
         val primary = Intent(Intent.ACTION_VIEW, Uri.parse(cfg.deepLink))
-        val fallback = Intent(Intent.ACTION_VIEW, Uri.parse(cfg.httpsLink))
-        try {
-            context.startActivity(primary)
-        } catch (_: Exception) {
+        val telegramPackages = listOf("org.telegram.messenger", "org.telegram.messenger.web", "org.thunderdog.challegram")
+        for (pkg in telegramPackages) {
             try {
-                context.startActivity(fallback)
-            } catch (_: Exception) {
-                copyToClipboard("TG Proxy", cfg.httpsLink, "Ссылка скопирована (Telegram не найден)")
+                context.startActivity(primary.setPackage(pkg))
+                return
+            } catch (_: ActivityNotFoundException) {
+                continue
             }
         }
+        showManualTgSetup = true
     }
 
     fun reconcileIfRunning() {
@@ -297,6 +313,7 @@ fun UnlockerAppRoot(
     }
 
     fun downloadAndInstall(release: ReleaseInfo) {
+        if (!BuildConfig.ENABLE_APK_UPDATES || downloadProgress != null) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             !context.packageManager.canRequestPackageInstalls()
         ) {
@@ -314,13 +331,20 @@ fun UnlockerAppRoot(
             val res = GitHubUpdater.downloadAndVerifyApk(context, release) { p ->
                 downloadProgress = p
             }
-            downloadProgress = null
-            res.onSuccess { installIntent ->
-                withContext(Dispatchers.Main) {
-                    context.startActivity(installIntent)
+            try {
+                res.onSuccess { installIntent ->
+                    withContext(Dispatchers.Main) {
+                        try {
+                            context.startActivity(installIntent)
+                        } catch (_: ActivityNotFoundException) {
+                            showSnack("Системный установщик APK недоступен")
+                        }
+                    }
+                }.onFailure { err ->
+                    showSnack(err.message ?: "Ошибка загрузки обновления")
                 }
-            }.onFailure { err ->
-                showSnack(err.message ?: "Ошибка загрузки обновления")
+            } finally {
+                downloadProgress = null
             }
         }
     }
@@ -463,7 +487,14 @@ fun UnlockerAppRoot(
                     },
                     onConnectTelegram = { openTelegramProxyLink(config) },
                     onCopyLink = {
-                        copyToClipboard("TG Proxy", config.httpsLink, "Ссылка на прокси скопирована")
+                        copyToClipboard("TG Proxy", config.deepLink, "Ссылка на прокси скопирована", sensitive = true)
+                    },
+                    onRotateSecret = { showRotateTgSecret = true },
+                    onSelectPrivacyMode = { mode ->
+                        tgDiagJob?.cancel()
+                        tgDiag = TgDiagProgress()
+                        repo.update { it.copy(tgPrivacyMode = mode) }
+                        restartTgIfRunning()
                     },
                     onStartTgDiag = {
                         tgDiagJob?.cancel()
@@ -472,8 +503,7 @@ fun UnlockerAppRoot(
                                 val finalDiag = TgDiagnosticsRunner.runDiagnostics(
                                     context = context,
                                     diagScope = this,
-                                    cfg = config.tg,
-                                    cachedCfDomains = config.cachedCfDomains,
+                                    config = repo.config.value,
                                 ) { p ->
                                     tgDiag = p
                                 }
@@ -492,7 +522,7 @@ fun UnlockerAppRoot(
                             cur.copy(
                                 tg = cur.tg.copy(
                                     channelMode = patch.channelMode,
-                                    disableSecurePort80 = patch.disableSecurePort80,
+                                    disableSecurePort80 = cur.allowPlainWebSocket && patch.disableSecurePort80,
                                     enableMiniByeDpi = patch.enableMiniByeDpi,
                                     miniDpiPreset = patch.miniDpiPreset ?: cur.tg.miniDpiPreset,
                                 )
@@ -818,6 +848,64 @@ fun UnlockerAppRoot(
             },
         )
     }
+
+    if (showManualTgSetup) {
+        AlertDialog(
+            onDismissRequest = { showManualTgSetup = false },
+            title = { Text("Настройка прокси вручную") },
+            text = {
+                Text(
+                    "Официальный клиент Telegram не найден. Для сторонних клиентов и форков добавьте MTProto-прокси вручную: сервер 127.0.0.1, порт ${config.tg.listenPort}, и вставьте скопированный секрет."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    copyToClipboard("TG Proxy", "dd${config.tgSecretHex}", "Секрет скопирован", sensitive = true)
+                    showManualTgSetup = false
+                }) { Text("Копировать секрет") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showManualTgSetup = false }) { Text("Закрыть") }
+            },
+        )
+    }
+
+    if (showRotateTgSecret) {
+        AlertDialog(
+            onDismissRequest = { showRotateTgSecret = false },
+            title = { Text("Сменить секрет прокси?") },
+            text = { Text("После смены секрета подключите прокси заново в Telegram.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    repo.update { it.copy(tgSecretHex = MtProtoCrypto.generateRandomSecretHex()) }
+                    showRotateTgSecret = false
+                    restartTgIfRunning()
+                    showSnack("Секрет прокси обновлён")
+                }) { Text("Сменить секрет") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRotateTgSecret = false }) { Text("Отмена") }
+            },
+        )
+    }
+
+    if (config.showTgPrivacyMigration) {
+        val dismiss: () -> Unit = {
+            repo.update { it.copy(showTgPrivacyMigration = false) }
+        }
+        AlertDialog(
+            onDismissRequest = dismiss,
+            title = { Text("Режим конфиденциальности Telegram") },
+            text = {
+                Text(
+                    "Для прежних настроек включена максимальная совместимость. Она допускает публичные прокси и WebSocket без TLS. Вы можете изменить режим на вкладке Telegram."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = dismiss) { Text("Понятно") }
+            },
+        )
+    }
 }
 
 private fun buildReportHeader(
@@ -833,14 +921,17 @@ private fun buildReportHeader(
         appendLine("Profile: ${profileName ?: "<custom>"} | batteryOptIgnored=$batteryOptIgnored | expert=${config.expertMode}")
         appendLine("Services: YT=${config.enableYouTube} | TG=${config.enableTelegram} | autoSwitch=${config.autoSwitchProfilesByNetwork} | watchdog=${config.enableSoftWatchdog}")
         appendLine("YT Config: strategy=${config.yt.strategy.id}, quic=${config.yt.quicMode.id}, ipv6=${config.yt.enableIpv6}, routing=${config.yt.routingMode.id}, dns=${config.yt.dnsServer}")
-        appendLine("TG Config: port=${config.tg.listenPort}, mode=${config.tg.channelMode.id}, port80=${config.tg.disableSecurePort80}, mediaCf=${config.tg.mediaViaCfOrWorker}, worker=${config.tg.workerDomainsRaw.ifBlank { "<none>" }}, miniDPI=${config.tg.enableMiniByeDpi}(${config.tg.miniDpiPreset.id})")
+        appendLine("TG Config: port=${config.tg.listenPort}, mode=${config.tg.channelMode.id}, privacy=${config.tgPrivacyMode.id}, port80=${config.allowPlainWebSocket}, mediaCf=${config.tg.mediaViaCfOrWorker}, miniDPI=${config.tg.enableMiniByeDpi}(${config.tg.miniDpiPreset.id})")
         if (config.lastYtDiagReport.isNotBlank()) {
             appendLine()
             appendLine(config.lastYtDiagReport.trimEnd())
         }
         if (config.lastTgDiagReport.isNotBlank()) {
             appendLine()
-            appendLine(config.lastTgDiagReport.trimEnd())
+            val report = config.lastTgDiagReport.trimEnd().lineSequence()
+                .filterNot { it.startsWith("Worker: ") }
+                .joinToString("\n")
+            appendLine(AppLogger.redactTelegramEndpoints(report))
         }
     }
 }

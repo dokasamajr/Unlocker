@@ -17,15 +17,18 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.DataInputStream
+import java.net.BindException
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.net.URLEncoder
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedDeque
 import java.util.concurrent.Semaphore
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -48,8 +51,9 @@ class TgWsProxyServer(
     private val dcRedirectsProvider: () -> Map<Int, String> = { MtProtoConstants.DEFAULT_DC_REDIRECTS },
     private val workerDomainsProvider: () -> List<String> = { emptyList() },
     private val customCfDomainsProvider: () -> List<String> = { emptyList() },
-    private val enablePublicCfPoolProvider: () -> Boolean = { true },
-    private val disableSecureProvider: () -> Boolean = { false },
+    private val enablePublicCfPoolProvider: () -> Boolean = { false },
+    private val allowPlainWebSocketProvider: () -> Boolean = { false },
+    private val preferPlainOnlyProvider: () -> Boolean = { false },
     private val channelModeProvider: () -> TgChannelMode = { TgChannelMode.AUTO },
     private val mediaViaCfOrWorkerProvider: () -> Boolean = { true },
     private val socksEndpointProvider: () -> SocksEndpoint? = { null },
@@ -64,6 +68,7 @@ class TgWsProxyServer(
     @Volatile
     private var serverSocket: ServerSocket? = null
     private val clientSockets = ConcurrentHashMap.newKeySet<Socket>()
+    private val sessionPermits = Semaphore(128)
 
     private val activeCount = AtomicInteger(0)
     private val directWsCount = AtomicInteger(0)
@@ -92,15 +97,19 @@ class TgWsProxyServer(
 
     private data class PooledWs(val ws: RawWebSocketClient, val createdAtMs: Long, val modeLabel: String)
     private val wsPool = ConcurrentHashMap<Pair<Int, Boolean>, ConcurrentLinkedDeque<PooledWs>>()
-    private val wsIpCooldownUntilMs = ConcurrentHashMap<String, Long>()
-    private val wsIpLastSuccessMs = ConcurrentHashMap<String, Long>()
-    private val wsIpConsecutiveFails = ConcurrentHashMap<String, Int>()
+    private val wsIpCooldownUntilMs = ConcurrentHashMap<Pair<String, Boolean>, Long>()
+    private val wsIpLastSuccessMs = ConcurrentHashMap<Pair<String, Boolean>, Long>()
+    private val wsIpConsecutiveFails = ConcurrentHashMap<Pair<String, Boolean>, Int>()
     private val directDialSemaphore = Semaphore(6)
     private val cfDomainPool = CfDomainPool().apply {
         loadCachedDomains(cachedCfDomains)
     }
     private val workerCooldownUntilMs = ConcurrentHashMap<Pair<String, Boolean>, Long>()
     private val workerFailures = ConcurrentHashMap<Pair<String, Boolean>, Int>()
+    private val workerZeroByteFailures = ConcurrentHashMap<Pair<String, Boolean>, Int>()
+    private val directMediaCooldownUntilMs = ConcurrentHashMap<Int, Long>()
+    private val directMediaFailTimestamps = ConcurrentHashMap<Int, ArrayDeque<Long>>()
+    private val directMediaLock = Any()
     private val tcpBackoffUntilMs = ConcurrentHashMap<Int, Long>()
     private val tcpFailures = ConcurrentHashMap<Int, Int>()
     private val lastSecretWarnMs = AtomicLong(0L)
@@ -108,9 +117,7 @@ class TgWsProxyServer(
     fun start(): Boolean {
         if (serverSocket != null) return true
         return try {
-            val srv = ServerSocket()
-            srv.reuseAddress = true
-            srv.bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), listenPort), 128)
+            val srv = bindServerSocketWithRetry()
             serverSocket = srv
 
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -155,10 +162,14 @@ class TgWsProxyServer(
         cfDomainPool.reset()
         workerCooldownUntilMs.clear()
         workerFailures.clear()
+        workerZeroByteFailures.clear()
+        directMediaCooldownUntilMs.clear()
+        synchronized(directMediaLock) {
+            directMediaFailTimestamps.clear()
+        }
 
         serverScope?.cancel()
         serverScope = null
-        activeCount.set(0)
         publishStats(running = false)
         AppLogger.infoTg("TG WS Proxy остановлен")
     }
@@ -174,12 +185,41 @@ class TgWsProxyServer(
         wsIpConsecutiveFails.clear()
         workerCooldownUntilMs.clear()
         workerFailures.clear()
+        workerZeroByteFailures.clear()
+        directMediaCooldownUntilMs.clear()
+        synchronized(directMediaLock) {
+            directMediaFailTimestamps.clear()
+        }
         tcpBackoffUntilMs.clear()
         tcpFailures.clear()
         cfDomainPool.clearCooldowns()
     }
 
+    private fun bindServerSocketWithRetry(maxAttempts: Int = 5, delayMs: Long = 100L): ServerSocket {
+        val bindAddr = InetSocketAddress(InetAddress.getByName("127.0.0.1"), listenPort)
+        var lastErr: BindException? = null
+        repeat(maxAttempts) { attempt ->
+            val srv = ServerSocket()
+            try {
+                srv.reuseAddress = true
+                srv.bind(bindAddr, 128)
+                return srv
+            } catch (e: BindException) {
+                runCatching { srv.close() }
+                lastErr = e
+                if (attempt < maxAttempts - 1) {
+                    Thread.sleep(delayMs)
+                }
+            } catch (e: Exception) {
+                runCatching { srv.close() }
+                throw e
+            }
+        }
+        throw lastErr ?: BindException("Address already in use: 127.0.0.1:$listenPort")
+    }
+
     fun forceRefreshCfDomains(): Int {
+        if (!enablePublicCfPoolProvider()) return 0
         val count = cfDomainPool.refreshFromGitHub(socksEndpointProvider(), onDomainsRefreshed)
         if (count > 0) {
             AppLogger.infoTg("Список CF-доменов обновлён с GitHub ($count доменов)")
@@ -239,12 +279,43 @@ class TgWsProxyServer(
         }
     }
 
+    internal fun isDirectWsIpInCooldown(
+        targetIp: String,
+        isMedia: Boolean,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean = nowMs < (wsIpCooldownUntilMs[targetIp to isMedia] ?: 0L)
+
+    internal fun recordDirectWsIpSuccess(
+        targetIp: String,
+        isMedia: Boolean,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        val key = targetIp to isMedia
+        wsIpLastSuccessMs[key] = nowMs
+        wsIpConsecutiveFails.remove(key)
+        wsIpCooldownUntilMs.remove(key)
+    }
+
+    internal fun recordDirectWsIpFailure(
+        targetIp: String,
+        isMedia: Boolean,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        val key = targetIp to isMedia
+        val lastSuccess = wsIpLastSuccessMs[key] ?: 0L
+        val fails = wsIpConsecutiveFails.merge(key, 1, Int::plus) ?: 1
+        if (nowMs - lastSuccess > DIRECT_RECENT_SUCCESS_GRACE_MS && fails >= 2) {
+            wsIpCooldownUntilMs[key] = nowMs + directWsBackoffMs(fails)
+        }
+    }
+
     private fun connectTelegramWs(
         candidateIps: List<String>,
         domains: List<String>,
         path: String,
         logFailures: Boolean,
         preferFronting: Boolean = false,
+        isMedia: Boolean = false,
     ): Pair<RawWebSocketClient, String>? {
         val socks = socksEndpointProvider()
         val frontMode = if (socks != null && preferredWsMode == WsConnectMode.SOCKS_FRONTED) {
@@ -270,8 +341,7 @@ class TgWsProxyServer(
 
         for (targetIp in candidateIps) {
             if (serverSocket == null) return null
-            val cooldownUntil = wsIpCooldownUntilMs[targetIp] ?: 0L
-            if (now < cooldownUntil) continue
+            if (isDirectWsIpInCooldown(targetIp, isMedia, now)) continue
 
             var ipConnected = false
             directDialSemaphore.acquire()
@@ -300,9 +370,7 @@ class TgWsProxyServer(
                                 secure = true,
                             )
                             preferredWsMode = mode
-                            wsIpLastSuccessMs[targetIp] = System.currentTimeMillis()
-                            wsIpConsecutiveFails.remove(targetIp)
-                            wsIpCooldownUntilMs.remove(targetIp)
+                            recordDirectWsIpSuccess(targetIp, isMedia)
                             ipConnected = true
                             return ws to "${mode.label}@$targetIp"
                         } catch (e: Exception) {
@@ -315,12 +383,7 @@ class TgWsProxyServer(
                 directDialSemaphore.release()
             }
             if (!ipConnected && serverSocket != null) {
-                val failNow = System.currentTimeMillis()
-                val lastSuccess = wsIpLastSuccessMs[targetIp] ?: 0L
-                val fails = wsIpConsecutiveFails.merge(targetIp, 1, Int::plus) ?: 1
-                if (failNow - lastSuccess > DIRECT_RECENT_SUCCESS_GRACE_MS && fails >= 2) {
-                    wsIpCooldownUntilMs[targetIp] = failNow + directWsBackoffMs(fails)
-                }
+                recordDirectWsIpFailure(targetIp, isMedia)
             }
         }
 
@@ -347,7 +410,7 @@ class TgWsProxyServer(
 
         val domains = MtProtoConstants.wsDomains(dc, isMedia)
         repeat(needed) {
-            val res = connectTelegramWs(candidateIps, domains, "/apiws", logFailures = false)
+            val res = connectTelegramWs(candidateIps, domains, "/apiws", logFailures = false, isMedia = isMedia)
             if (res != null) {
                 deque.offerLast(PooledWs(res.first, System.currentTimeMillis(), res.second))
             } else {
@@ -389,6 +452,7 @@ class TgWsProxyServer(
             path = path,
             logFailures = true,
             preferFronting = preferFronting,
+            isMedia = isMedia,
         )
     }
 
@@ -399,17 +463,15 @@ class TgWsProxyServer(
             } catch (_: Exception) {
                 if (srv.isClosed) break else continue
             }
+            if (!scope.isActive || !sessionPermits.tryAcquire()) {
+                runCatching { client.close() }
+                continue
+            }
             clientSockets.add(client)
-            scope.launch {
-                try {
-                    handleClient(client)
-                } finally {
-                    clientSockets.remove(client)
-                    try {
-                        client.close()
-                    } catch (_: Exception) {
-                    }
-                }
+            scope.launch { handleClient(client) }.invokeOnCompletion {
+                clientSockets.remove(client)
+                runCatching { client.close() }
+                sessionPermits.release()
             }
         }
     }
@@ -420,13 +482,21 @@ class TgWsProxyServer(
         try {
             client.tcpNoDelay = true
             client.keepAlive = true
-            client.soTimeout = 10_000
             val inp = DataInputStream(client.getInputStream())
             val out = client.getOutputStream()
 
             val handshake = ByteArray(MtProtoConstants.HANDSHAKE_LEN)
             try {
-                inp.readFully(handshake)
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+                var received = 0
+                while (received < handshake.size) {
+                    val remaining = deadline - System.nanoTime()
+                    if (remaining <= 0) throw SocketTimeoutException("MTProto handshake timed out")
+                    client.soTimeout = TimeUnit.NANOSECONDS.toMillis(remaining).coerceAtLeast(1).toInt()
+                    val read = inp.read(handshake, received, handshake.size - received)
+                    if (read < 0) return
+                    received += read
+                }
             } catch (_: Exception) {
                 return
             }
@@ -453,7 +523,15 @@ class TgWsProxyServer(
             val workers = workerDomainsProvider()
             val customCf = customCfDomainsProvider()
             val canCfProxy = (customCf.isNotEmpty() || enablePublicCfPoolProvider()) && !parsed.isTestDc
-            val routeMediaToCf = mediaViaCfOrWorkerProvider() && parsed.isMedia && !parsed.isTestDc
+            val directMediaStalled = parsed.isMedia && (directMediaCooldownUntilMs[dc] ?: 0L) > System.currentTimeMillis()
+            val routeMediaBeforeDirect = shouldRouteMediaBeforeDirectWs(
+                mediaViaCfOrWorker = mediaViaCfOrWorkerProvider(),
+                isMedia = parsed.isMedia,
+                isTestDc = parsed.isTestDc,
+                hasCustomWorker = workers.isNotEmpty(),
+                canCfProxy = canCfProxy,
+                directMediaStalled = directMediaStalled,
+            )
 
             if (mode == TgChannelMode.CF_PROXY && !parsed.isTestDc) {
                 if (canCfProxy && tryCfProxyFallback(client, inp, out, relayInit, ctx, parsed, customCf, sessionTag)) return
@@ -462,30 +540,42 @@ class TgWsProxyServer(
                 return
             }
 
-            if ((mode == TgChannelMode.CF_WORKER || routeMediaToCf) && !parsed.isTestDc) {
+            if (mode == TgChannelMode.CF_WORKER && !parsed.isTestDc) {
                 if (workers.isNotEmpty() && tryCloudflareWorker(client, inp, out, relayInit, ctx, parsed, workers, sessionTag)) return
                 if (canCfProxy && tryCfProxyFallback(client, inp, out, relayInit, ctx, parsed, customCf, sessionTag)) return
-                if (!routeMediaToCf) {
-                    val directRes = pollOrConnectDirectWs(dc, parsed.isMedia, parsed.isTestDc, preferFronting = false)
-                    if (directRes != null) {
-                        val (directWs, modeLabel) = directRes
-                        directWsCount.incrementAndGet()
-                        recordActiveChannel(parsed.isMedia, "Direct WS ($modeLabel)")
-                        publishStats(running = true)
-                        AppLogger.infoTg("$sessionTag → Direct WS ($modeLabel)")
-                        val splitter = MsgSplitter(parsed.protoInt)
-                        directWs.use { ws ->
-                            ws.sendBinary(relayInit)
-                            bridgeWs(client, inp, out, ws, ctx, splitter, sessionTag, cfDomainBase = null)
-                        }
-                        return
+                val directRes = pollOrConnectDirectWs(dc, parsed.isMedia, parsed.isTestDc, preferFronting = false)
+                if (directRes != null) {
+                    val (directWs, modeLabel) = directRes
+                    directWsCount.incrementAndGet()
+                    recordActiveChannel(parsed.isMedia, "Direct WS ($modeLabel)")
+                    publishStats(running = true)
+                    AppLogger.infoTg("$sessionTag → Direct WS ($modeLabel)")
+                    val splitter = MsgSplitter(parsed.protoInt)
+                    directWs.use { ws ->
+                        ws.sendBinary(relayInit)
+                        bridgeWs(client, inp, out, ws, ctx, splitter, sessionTag, cfDomainBase = null, dc = dc, isMedia = parsed.isMedia)
                     }
+                    return
                 }
                 tryTcpFallback(client, inp, out, relayInit, ctx, dc, mediaLabel)
                 return
             }
 
-            // AUTO or DIRECT_FRONTING: Direct Telegram WS → Worker → CF Proxy → Direct TCP
+            // AUTO or DIRECT_FRONTING:
+            // When media acceleration is enabled (or Direct WS media stalled), route media through Worker / CF first if allowed by privacy mode.
+            var triedWorkers = false
+            var triedCfProxy = false
+            if (routeMediaBeforeDirect) {
+                if (workers.isNotEmpty()) {
+                    triedWorkers = true
+                    if (tryCloudflareWorker(client, inp, out, relayInit, ctx, parsed, workers, sessionTag)) return
+                }
+                if (canCfProxy) {
+                    triedCfProxy = true
+                    if (tryCfProxyFallback(client, inp, out, relayInit, ctx, parsed, customCf, sessionTag)) return
+                }
+            }
+
             val directRes = pollOrConnectDirectWs(
                 dc = dc,
                 isMedia = parsed.isMedia,
@@ -501,16 +591,16 @@ class TgWsProxyServer(
                 val splitter = MsgSplitter(parsed.protoInt)
                 directWs.use { ws ->
                     ws.sendBinary(relayInit)
-                    bridgeWs(client, inp, out, ws, ctx, splitter, sessionTag, cfDomainBase = null)
+                    bridgeWs(client, inp, out, ws, ctx, splitter, sessionTag, cfDomainBase = null, dc = dc, isMedia = parsed.isMedia)
                 }
                 return
             }
 
-            if (workers.isNotEmpty() && !parsed.isTestDc) {
+            if (!triedWorkers && workers.isNotEmpty() && !parsed.isTestDc) {
                 if (tryCloudflareWorker(client, inp, out, relayInit, ctx, parsed, workers, sessionTag)) return
             }
 
-            if (canCfProxy) {
+            if (!triedCfProxy && canCfProxy) {
                 if (tryCfProxyFallback(client, inp, out, relayInit, ctx, parsed, customCf, sessionTag)) return
             }
 
@@ -540,13 +630,16 @@ class TgWsProxyServer(
         val encodedDst = URLEncoder.encode(dstIp, "UTF-8")
         val path = "/apiws?dst=$encodedDst&dc=$dc"
 
-        val disableSecure = disableSecureProvider()
+        val allowPlain = allowPlainWebSocketProvider()
+        val disableSecure = allowPlain && preferPlainOnlyProvider()
         val socks = socksEndpointProvider()
         val transportModes = buildList {
             if (!disableSecure && socks != null) add(true to socks)
             if (!disableSecure) add(true to null)
-            add(false to null)
-            if (socks != null) add(false to socks)
+            if (allowPlain) {
+                add(false to null)
+                if (socks != null) add(false to socks)
+            }
         }
 
         val now = System.currentTimeMillis()
@@ -586,12 +679,26 @@ class TgWsProxyServer(
                 workerCount.incrementAndGet()
                 val port = if (secure) 443 else 80
                 val via = if (useSocks != null) " +ByeDPI" else ""
-                recordActiveChannel(parsed.isMedia, "CF Worker ($workerHost:$port$via)")
+                val transport = if (secure) "WSS" else "WS"
+                recordActiveChannel(parsed.isMedia, "CF Worker $transport ($workerHost:$port$via)")
                 publishStats(running = true)
                 AppLogger.infoTg("$sessionTag → CF Worker ($workerHost:$port$via)")
                 ws.use {
                     it.sendBinary(relayInit)
-                    bridgeWs(client, inp, out, it, ctx, splitter = null, sessionTag = sessionTag, cfDomainBase = null)
+                    bridgeWs(
+                        client,
+                        inp,
+                        out,
+                        it,
+                        ctx,
+                        splitter = null,
+                        sessionTag = sessionTag,
+                        cfDomainBase = null,
+                        dc = dc,
+                        isMedia = parsed.isMedia,
+                        workerHost = workerHost,
+                        workerSecure = secure,
+                    )
                 }
                 return true
             }
@@ -614,26 +721,21 @@ class TgWsProxyServer(
     ): Boolean {
         val dc = parsed.dcId
         val mappedDc = if (dc == 203) 2 else dc
-        val disableSecure = disableSecureProvider()
+        val allowPlain = allowPlainWebSocketProvider()
+        val disableSecure = allowPlain && preferPlainOnlyProvider()
         val socks = socksEndpointProvider()
+        if (customDomains.isEmpty() && !enablePublicCfPoolProvider()) return false
         val candidates = cfDomainPool.nextCandidates(customDomains, limit = 5)
 
         val transportModes = buildList {
+            val preferPlain = allowPlain && !disableSecure && !cfDomainPool.prefersTls
+            if (preferPlain) add(false to false)
             if (!disableSecure) {
-                val tlsFirst = cfDomainPool.prefersTls
-                if (tlsFirst) {
-                    if (socks != null) add(true to true)
-                    add(true to false)
-                    add(false to false)
-                    if (socks != null) add(false to true)
-                } else {
-                    add(false to false)
-                    if (socks != null) add(true to true)
-                    add(true to false)
-                    if (socks != null) add(false to true)
-                }
-            } else {
-                add(false to false)
+                if (socks != null) add(true to true)
+                add(true to false)
+            }
+            if (allowPlain) {
+                if (!preferPlain) add(false to false)
                 if (socks != null) add(false to true)
             }
         }
@@ -671,13 +773,26 @@ class TgWsProxyServer(
                 cfProxyCount.incrementAndGet()
                 val port = if (secure) 443 else 80
                 val via = if (useSocks) " +ByeDPI" else ""
-                recordActiveChannel(parsed.isMedia, "CF Proxy ($host:$port$via)")
+                val transport = if (secure) "WSS" else "WS"
+                recordActiveChannel(parsed.isMedia, "CF Proxy $transport ($host:$port$via)")
                 publishStats(running = true)
                 AppLogger.infoTg("$sessionTag → CF Proxy ($host:$port$via)")
                 val splitter = MsgSplitter(parsed.protoInt)
                 ws.use {
                     it.sendBinary(relayInit)
-                    bridgeWs(client, inp, out, it, ctx, splitter = splitter, sessionTag = sessionTag, cfDomainBase = base)
+                    bridgeWs(
+                        client,
+                        inp,
+                        out,
+                        it,
+                        ctx,
+                        splitter = splitter,
+                        sessionTag = sessionTag,
+                        cfDomainBase = base,
+                        dc = dc,
+                        isMedia = parsed.isMedia,
+                        cfSecure = secure,
+                    )
                 }
                 return true
             }
@@ -798,6 +913,11 @@ class TgWsProxyServer(
         splitter: MsgSplitter?,
         sessionTag: String,
         cfDomainBase: String?,
+        dc: Int = 0,
+        isMedia: Boolean = false,
+        workerHost: String? = null,
+        workerSecure: Boolean? = null,
+        cfSecure: Boolean? = null,
     ) = coroutineScope {
         val startedMs = System.currentTimeMillis()
         val sessionUp = AtomicLong(0L)
@@ -901,6 +1021,59 @@ class TgWsProxyServer(
                     onWatchdogNotice("Watchdog: переключён CF-домен после серии обрывов ($cfDomainBase)")
                 }
             }
+            if (cfDomainBase != null && cfSecure == true && allowPlainWebSocketProvider()) {
+                val switchedToPlain = cfDomainPool.recordTlsSessionClose(
+                    reason = reason,
+                    bytesUp = sessionUp.get(),
+                    bytesDown = sessionDown.get(),
+                    elapsedMs = elapsedMs,
+                )
+                if (switchedToPlain) {
+                    AppLogger.warnTg("CF Proxy :443 зависает (~16 КБ) — временное переключение на порт 80 (10 мин)")
+                    onWatchdogNotice("Обнаружен блок 16 КБ на TLS:443 — временный переход на порт 80")
+                }
+            }
+            if (isMedia && cfDomainBase == null && workerHost == null && dc > 0) {
+                if (sessionDown.get() >= DIRECT_MEDIA_STALL_MAX_DOWN_BYTES) {
+                    directMediaCooldownUntilMs.remove(dc)
+                    synchronized(directMediaLock) {
+                        directMediaFailTimestamps[dc]?.clear()
+                    }
+                } else if (reason == "upstream EOF" || reason == "client EOF") {
+                    val now = System.currentTimeMillis()
+                    val stalled = synchronized(directMediaLock) {
+                        val queue = directMediaFailTimestamps.getOrPut(dc) { ArrayDeque() }
+                        while (queue.isNotEmpty() && now - queue.first() > DIRECT_MEDIA_STALL_WINDOW_MS) {
+                            queue.removeFirst()
+                        }
+                        queue.addLast(now)
+                        if (queue.size >= 2) {
+                            directMediaCooldownUntilMs[dc] = now + DIRECT_MEDIA_COOLDOWN_MS
+                            queue.clear()
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (stalled) {
+                        AppLogger.warnTg("DC$dc media: Direct WS не отдаёт данные — временный перевод медиа на CF/Worker")
+                    }
+                }
+            }
+            if (workerHost != null && workerSecure != null) {
+                val key = workerHost to workerSecure
+                if (sessionDown.get() > 0L) {
+                    workerZeroByteFailures.remove(key)
+                } else if (sessionUp.get() > 0L && elapsedMs >= 3_000L) {
+                    val fails = workerZeroByteFailures.merge(key, 1, Int::plus) ?: 1
+                    if (fails >= 2) {
+                        workerCooldownUntilMs[key] = System.currentTimeMillis() + WORKER_ZERO_BYTE_COOLDOWN_MS
+                        workerZeroByteFailures.remove(key)
+                        val port = if (workerSecure) 443 else 80
+                        AppLogger.warnTg("CF Worker ($workerHost:$port) не отвечает (↓0B) — временный переход на резервный канал")
+                    }
+                }
+            }
         }
     }
 
@@ -912,7 +1085,7 @@ class TgWsProxyServer(
 
     private fun publishStats(running: Boolean) {
         _stats.value = TgProxyStats(
-            running = running,
+            running = running && serverSocket != null,
             activeSessions = activeCount.get(),
             directWsSessions = directWsCount.get(),
             workerSessions = workerCount.get(),
@@ -931,9 +1104,23 @@ class TgWsProxyServer(
         private const val WORKER_CONNECT_TIMEOUT_MS = 3000
         private const val CF_CONNECT_TIMEOUT_MS = 3500
         private const val DIRECT_RECENT_SUCCESS_GRACE_MS = 5_000L
+        private const val DIRECT_MEDIA_STALL_MAX_DOWN_BYTES = 4096L
+        private const val DIRECT_MEDIA_STALL_WINDOW_MS = 45_000L
+        private const val DIRECT_MEDIA_COOLDOWN_MS = 10 * 60_000L
+        private const val WORKER_ZERO_BYTE_COOLDOWN_MS = 120_000L
         private const val WS_READ_TIMEOUT_MS = 115_000
         private const val CF_CACHE_TTL_MS = 12 * 3600_000L
         private const val FRONTING_SNI = "sprinthost.ru"
+
+        internal fun shouldRouteMediaBeforeDirectWs(
+            mediaViaCfOrWorker: Boolean,
+            isMedia: Boolean,
+            isTestDc: Boolean,
+            hasCustomWorker: Boolean,
+            canCfProxy: Boolean,
+            directMediaStalled: Boolean = false,
+        ): Boolean = isMedia && !isTestDc && (hasCustomWorker || canCfProxy) &&
+            (mediaViaCfOrWorker || directMediaStalled)
 
         internal fun directWsBackoffMs(consecutiveFailures: Int): Long = when {
             consecutiveFailures <= 2 -> WS_IP_COOLDOWN_MS

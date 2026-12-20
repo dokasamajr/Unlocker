@@ -1,5 +1,6 @@
 #include <jni.h>
 #include <android/log.h>
+#include <arpa/inet.h>
 #include <getopt.h>
 #include <pthread.h>
 #include <signal.h>
@@ -73,7 +74,8 @@ JNIEXPORT jint JNICALL
 Java_com_unlocker_app_nativebridge_ByeDpiBridge_nativeCreateSocket(
         JNIEnv *env,
         jobject thiz,
-        jobjectArray args) {
+        jobjectArray args,
+        jint port) {
     (void)thiz;
     pthread_mutex_lock(&state_mutex);
 
@@ -105,6 +107,17 @@ Java_com_unlocker_app_nativebridge_ByeDpiBridge_nativeCreateSocket(
         reset_byedpi_state();
         pthread_mutex_unlock(&state_mutex);
         return -1;
+    }
+
+    if (port < 1024 || port > 65535 ||
+            params.laddr.sa.sa_family != AF_INET ||
+            params.laddr.in.sin_addr.s_addr != htonl(INADDR_LOOPBACK) ||
+            params.laddr.in.sin_port != htons((uint16_t)port)) {
+        __android_log_print(ANDROID_LOG_ERROR, "UnlockerByeDPI",
+                            "Listener must use IPv4 loopback and the configured port");
+        reset_byedpi_state();
+        pthread_mutex_unlock(&state_mutex);
+        return -2;
     }
 
     if (init() < 0) {

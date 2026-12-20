@@ -15,6 +15,9 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
 import java.util.Base64
+import java.util.concurrent.ScheduledThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLSocket
@@ -82,7 +85,7 @@ class RawWebSocketClient private constructor(
     fun recv(): ByteArray? {
         while (!closed) {
             val frame = try {
-                readFrame(input)
+                readFrame(input, MAX_MESSAGE_LEN - fragBuffer.size())
             } catch (_: EOFException) {
                 return null
             }
@@ -118,9 +121,6 @@ class RawWebSocketClient private constructor(
                         return frame.payload
                     }
                     fragBuffer.write(frame.payload)
-                    if (fragBuffer.size() > MAX_MESSAGE_LEN) {
-                        throw IOException("WebSocket message exceeds limit: ${fragBuffer.size()}")
-                    }
                     if (frame.fin) {
                         val complete = fragBuffer.toByteArray()
                         fragBuffer.reset()
@@ -133,16 +133,7 @@ class RawWebSocketClient private constructor(
     }
 
     override fun close() {
-        if (!closed) {
-            closed = true
-            try {
-                synchronized(writeLock) {
-                    output.write(buildFrame(OP_CLOSE, ByteArray(0), mask = true))
-                    output.flush()
-                }
-            } catch (_: Exception) {
-            }
-        }
+        closed = true
         try {
             socket.close()
         } catch (_: Exception) {
@@ -163,6 +154,12 @@ class RawWebSocketClient private constructor(
         const val OP_PING = 0x9
         const val OP_PONG = 0xA
         const val MAX_MESSAGE_LEN = 16 * 1024 * 1024
+        private const val MAX_HEADER_BYTES = 64 * 1024
+        private const val MAX_HEADER_LINE_BYTES = 8 * 1024
+        private const val MAX_HANDSHAKE_MS = 15_000L
+        private val handshakeTimer = ScheduledThreadPoolExecutor(1) { task ->
+            Thread(task, "unlocker-ws-handshake").apply { isDaemon = true }
+        }.apply { removeOnCancelPolicy = true }
         private const val WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
         private val secureRandom = SecureRandom()
@@ -205,23 +202,29 @@ class RawWebSocketClient private constructor(
             socks: SocksEndpoint?,
             timeoutMs: Int = 8000,
         ): Socket {
-            if (socks == null) {
-                val sock = Socket()
-                sock.tcpNoDelay = true
-                sock.keepAlive = true
-                sock.soTimeout = timeoutMs
-                sock.connect(InetSocketAddress(connectHost, connectPort), timeoutMs)
-                sock.soTimeout = 0
-                return sock
-            }
-
             val sock = Socket()
             try {
-                sock.tcpNoDelay = true
-                sock.keepAlive = true
-                sock.soTimeout = timeoutMs
-                sock.connect(InetSocketAddress(socks.host, socks.port), timeoutMs)
+                connectTcp(sock, connectHost, connectPort, socks, timeoutMs)
+                return sock
+            } catch (e: Exception) {
+                runCatching { sock.close() }
+                throw e
+            }
+        }
 
+        private fun connectTcp(
+            sock: Socket,
+            connectHost: String,
+            connectPort: Int,
+            socks: SocksEndpoint?,
+            timeoutMs: Int,
+        ) {
+            sock.tcpNoDelay = true
+            sock.keepAlive = true
+            sock.soTimeout = timeoutMs
+            sock.connect(InetSocketAddress(socks?.host ?: connectHost, socks?.port ?: connectPort), timeoutMs)
+
+            if (socks != null) {
                 val out = sock.getOutputStream()
                 val inp = DataInputStream(sock.getInputStream())
 
@@ -254,16 +257,8 @@ class RawWebSocketClient private constructor(
                     }
                     else -> throw IOException("SOCKS5 unknown ATYP=$atyp")
                 }
-
-                sock.soTimeout = 0
-                return sock
-            } catch (e: Exception) {
-                try {
-                    sock.close()
-                } catch (_: Exception) {
-                }
-                throw e
             }
+            sock.soTimeout = 0
         }
 
         fun connect(
@@ -277,8 +272,15 @@ class RawWebSocketClient private constructor(
             secure: Boolean = true,
         ): RawWebSocketClient {
             val port = if (secure) 443 else 80
-            val rawSock = openTcpViaOptionalSocks(connectHost, port, socks, timeoutMs)
+            val rawSock = Socket()
+            val handshakeFinished = AtomicBoolean(false)
+            val deadline = handshakeTimer.schedule(
+                { if (handshakeFinished.compareAndSet(false, true)) runCatching { rawSock.close() } },
+                MAX_HANDSHAKE_MS,
+                TimeUnit.MILLISECONDS,
+            )
             try {
+                connectTcp(rawSock, connectHost, port, socks, timeoutMs)
                 rawSock.soTimeout = timeoutMs
                 val transportSock: Socket = if (secure) {
                     val sslSock = sslSocketFactory.createSocket(rawSock, sniHost, 443, true) as SSLSocket
@@ -322,14 +324,20 @@ class RawWebSocketClient private constructor(
                 out.write(request.toByteArray(StandardCharsets.US_ASCII))
                 out.flush()
 
-                val statusLine = readAsciiLine(inp)
+                var headerBytesLeft = MAX_HEADER_BYTES
+                fun nextHeaderLine(): String {
+                    val (line, byteCount) = readAsciiLine(inp, minOf(MAX_HEADER_LINE_BYTES, headerBytesLeft))
+                    headerBytesLeft -= byteCount
+                    return line
+                }
+                val statusLine = nextHeaderLine()
                 if (!statusLine.contains(" 101 ")) {
                     throw IOException("WebSocket upgrade failed ($domainHeader$path): $statusLine")
                 }
 
                 var acceptHeader: String? = null
                 while (true) {
-                    val line = readAsciiLine(inp)
+                    val line = nextHeaderLine()
                     if (line.isEmpty()) break
                     val colon = line.indexOf(':')
                     if (colon > 0) {
@@ -346,6 +354,7 @@ class RawWebSocketClient private constructor(
                 }
 
                 transportSock.soTimeout = 0
+                if (!handshakeFinished.compareAndSet(false, true)) throw IOException("WebSocket handshake timed out")
                 return RawWebSocketClient(transportSock, inp, out)
             } catch (e: Exception) {
                 try {
@@ -353,6 +362,8 @@ class RawWebSocketClient private constructor(
                 } catch (_: Exception) {
                 }
                 throw e
+            } finally {
+                deadline.cancel(false)
             }
         }
 
@@ -428,7 +439,7 @@ class RawWebSocketClient private constructor(
             return frame
         }
 
-        fun readFrame(inp: DataInputStream): WsFrame {
+        fun readFrame(inp: DataInputStream, maxDataLength: Int = MAX_MESSAGE_LEN): WsFrame {
             val b0 = inp.readUnsignedByte()
             val b1 = inp.readUnsignedByte()
             val fin = (b0 and 0x80) != 0
@@ -442,7 +453,8 @@ class RawWebSocketClient private constructor(
                 length = inp.readLong()
             }
 
-            if (length < 0 || length > MAX_MESSAGE_LEN) {
+            val limit = if (opcode in OP_CONT..OP_BINARY) minOf(maxDataLength, MAX_MESSAGE_LEN) else 125
+            if (length < 0 || length > limit) {
                 throw IOException("Invalid WebSocket frame length: $length")
             }
 
@@ -459,16 +471,15 @@ class RawWebSocketClient private constructor(
             return WsFrame(opcode = opcode, payload = payload, fin = fin)
         }
 
-        private fun readAsciiLine(inp: DataInputStream): String {
+        private fun readAsciiLine(inp: DataInputStream, byteLimit: Int): Pair<String, Int> {
             val sb = StringBuilder(64)
-            while (true) {
+            for (byteCount in 1..byteLimit) {
                 val ch = inp.read()
                 if (ch < 0) throw EOFException("Unexpected EOF while reading HTTP header")
-                if (ch == '\n'.code) break
+                if (ch == '\n'.code) return sb.toString() to byteCount
                 if (ch != '\r'.code) sb.append(ch.toChar())
-                if (sb.length > 8192) throw IOException("HTTP header line too long")
             }
-            return sb.toString()
+            throw IOException("WebSocket response headers exceed limit")
         }
     }
 }
